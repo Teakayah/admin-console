@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: admin-console
+  annotations:
+    kubernetes.io/ingress.class: internal-nginx
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+spec:
+  ingressClassName: internal-nginx
+  tls:
+    - hosts:
+        - admin-console.internal
+      secretName: admin-console-tls
+  rules:
+    - host: admin-console.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: admin-console
+                port:
+                  number: 8010

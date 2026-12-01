@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-and-i18n:
+    name: Frontend Build, Locale Parity & Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build frontend & compile locale/en.json + locale/fr.json
+        run: |
+          node scripts/build_frontend.mjs
+          node --check frontend/dist/assets/app.js
+      - name: Verify generated_messages.ts is committed and in sync
+        run: git diff --exit-code frontend/src/generated_messages.ts
+
+  backend-and-security:
+    name: Backend Tests, Bandit & pip-audit
+    runs-on: ubuntu-latest
+    needs: frontend-and-i18n
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node scripts/build_frontend.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Bytecode compilation check
+        run: python -m compileall -q src tests
+      - name: Run Bandit SAST
+        run: bandit -r src -ll -q
+      - name: Run pip-audit (blocking)
+        run: pip-audit -r requirements.txt
+      - name: Run pytest suite
+        run: pytest -v --ignore=tests/test_ui_e2e_a11y.py
+
+  e2e-and-a11y:
+    name: Accessibility & Playwright E2E
+    runs-on: ubuntu-latest
+    needs: frontend-and-i18n
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: node scripts/build_frontend.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          python -m playwright install --with-deps chromium
+      - run: pytest -v tests/test_ui_e2e_a11y.py
+
+  k8s-helm-validation:
+    name: Kubernetes & Helm Manifest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Helm lint & template check
+        run: |
+          helm lint charts/admin-console
+          helm template admin-console charts/admin-console > /tmp/rendered.yaml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          pip install PyYAML jsonschema pytest
+          pytest -v tests/test_manifests.py

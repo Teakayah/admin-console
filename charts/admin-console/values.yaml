@@ -1,0 +1,133 @@
+nameOverride: ""
+fullnameOverride: "admin-console"
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/org/admin-console
+  tag: "1.0.0"
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
+
+podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  seccompProfile:
+    type: RuntimeDefault
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8010
+  targetPort: 8010
+
+resources:
+  requests:
+    cpu: "150m"
+    memory: "256Mi"
+    ephemeral-storage: "128Mi"
+  limits:
+    cpu: "1000m"
+    memory: "512Mi"
+    ephemeral-storage: "512Mi"
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+app:
+  environment: production
+  enableMockAuth: false
+  port: 8010
+  allowedOrigins:
+    - https://admin-console.internal
+  downstreamStatusTimeoutSeconds: "3.0"
+  downstreamActionTimeoutSeconds: "10.0"
+
+entra:
+  tenantId: ""
+  clientId: ""
+  apiAudience: ""
+  redirectUri: "https://admin-console.internal/api/v1/auth/callback"
+  existingSecretName: "admin-console-secrets"
+
+environments:
+  development:
+    label_en: Development
+    label_fr: Développement
+    portal_url: http://dd-portal-service.dev.svc.cluster.local:8000
+    dictionary_api_url: http://dd-api-service.dev.svc.cluster.local:8080
+    table_data_api_url: http://table-data-api-service.dev.svc.cluster.local:8090
+    allowed_roles:
+      - operations_viewer
+      - service_operator
+      - brand_administrator
+      - access_approver
+      - admin
+  staging:
+    label_en: Staging
+    label_fr: Préproduction
+    portal_url: https://portal.staging.internal
+    dictionary_api_url: https://dict-api.staging.internal
+    table_data_api_url: https://table-api.staging.internal
+    allowed_roles:
+      - operations_viewer
+      - service_operator
+      - brand_administrator
+      - access_approver
+      - admin
+  production:
+    label_en: Production
+    label_fr: Production
+    portal_url: https://portal.prod.internal
+    dictionary_api_url: https://dict-api.prod.internal
+    table_data_api_url: https://table-api.prod.internal
+    allowed_roles:
+      - operations_viewer
+      - service_operator
+      - brand_administrator
+      - access_approver
+      - admin
+
+ingress:
+  enabled: true
+  className: internal-nginx
+  host: admin-console.internal
+  annotations:
+    kubernetes.io/ingress.class: internal-nginx
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+  tls:
+    enabled: true
+    secretName: admin-console-tls
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: ingress-internal
+  dnsNamespace: kube-system
+  dnsPodAppLabel: kube-dns
+  allowedPrivateCidrs:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16

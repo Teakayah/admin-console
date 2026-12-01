@@ -1,0 +1,27 @@
+services:
+  admin-console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8010:8010"
+    environment:
+      ENVIRONMENT: development
+      ENABLE_MOCK_AUTH: "true"
+      PORT: "8010"
+      STATE_SIGNING_KEY: dev-only-ephemeral-signing-key-change-in-production
+      ALLOWED_ORIGINS: http://localhost:8010
+      ENVIRONMENTS_CONFIG: /app/environments.example.yaml
+      STATE_DB_PATH: /data/admin_console.sqlite
+    volumes:
+      - admin_console_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  admin_console_data:

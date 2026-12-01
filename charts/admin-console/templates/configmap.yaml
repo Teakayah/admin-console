@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "admin-console.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "admin-console.labels" . | nindent 4 }}
+data:
+  ENVIRONMENT: {{ .Values.app.environment | quote }}
+  ENABLE_MOCK_AUTH: {{ .Values.app.enableMockAuth | quote }}
+  PORT: {{ .Values.app.port | quote }}
+  ALLOWED_ORIGINS: {{ join "," .Values.app.allowedOrigins | quote }}
+  DOWNSTREAM_STATUS_TIMEOUT_SECONDS: {{ .Values.app.downstreamStatusTimeoutSeconds | quote }}
+  DOWNSTREAM_ACTION_TIMEOUT_SECONDS: {{ .Values.app.downstreamActionTimeoutSeconds | quote }}
+  ADMIN_CONSOLE_TENANT_ID: {{ .Values.entra.tenantId | quote }}
+  ADMIN_CONSOLE_CLIENT_ID: {{ .Values.entra.clientId | quote }}
+  ADMIN_CONSOLE_API_AUDIENCE: {{ .Values.entra.apiAudience | quote }}
+  ADMIN_CONSOLE_REDIRECT_URI: {{ .Values.entra.redirectUri | quote }}
+  ENVIRONMENTS_CONFIG: "/etc/admin-console/environments.yaml"
+  environments.yaml: |
+    environments:
+      {{- toYaml .Values.environments | nindent 6 }}
