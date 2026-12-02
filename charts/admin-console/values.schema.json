@@ -57,11 +57,27 @@
     },
     "ingress": {
       "type": "object",
-      "required": ["enabled", "className", "stickySession", "privateCidrs"],
+      "required": ["enabled", "className", "tls", "stickySession", "privateCidrs"],
       "properties": {
         "enabled": { "type": "boolean" },
         "className": { "const": "internal-nginx" },
         "host": { "type": "string", "minLength": 1 },
+        "tls": {
+          "type": "object",
+          "required": ["enabled", "secretName"],
+          "properties": {
+            "enabled": { "const": true },
+            "secretName": { "type": "string", "minLength": 1 }
+          }
+        },
+        "annotations": {
+          "type": "object",
+          "propertyNames": {
+            "not": {
+              "pattern": "^nginx\\.ingress\\.kubernetes\\.io/(.*-snippet|whitelist-source-range|allowlist-source-range)$"
+            }
+          }
+        },
         "stickySession": {
           "type": "object",
           "required": ["enabled", "cookieName"],
@@ -73,7 +89,7 @@
         "privateCidrs": {
           "type": "array",
           "minItems": 1,
-          "items": { "type": "string", "minLength": 1 }
+          "items": { "type": "string", "minLength": 1, "not": { "pattern": "/0$" } }
         }
       }
     },

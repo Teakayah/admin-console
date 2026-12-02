@@ -4,11 +4,10 @@ from __future__ import annotations
 import httpx
 from streamlit.testing.v1 import AppTest
 
-from platform_core.sync_worker import DEFAULT_DLQ_STREAM
 from src.config import BASE_DIR
 from src.http_client import clear_http_overrides, register_service_transport
 from src.store import InMemoryRedisClient, get_store, reset_store
-from tests.conftest import DownstreamSimState, build_downstream_apps
+from tests.conftest import DownstreamSimState, build_downstream_apps, seed_dead_letter
 
 
 def _setup_streamlit_env(tmp_path, monkeypatch):
@@ -90,22 +89,7 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
     sim = _setup_streamlit_env(tmp_path, monkeypatch)
     try:
         store = get_store()
-        store.redis.xadd(
-            DEFAULT_DLQ_STREAM,
-            {
-                "op": "upsert",
-                "table": "console_audit_log",
-                "pk_field": "event_id",
-                "pk_value": "ac-ui-dlq-1",
-                "payload_json": '{"event_id": "ac-ui-dlq-1"}',
-                "updated_at": "2026-12-01T20:00:00Z",
-                "actor": "ops@research-org.ca",
-                "correlation_id": "corr-ui-dlq",
-                "attempts": "3",
-                "error": "Simulated warehouse error",
-                "failed_at": "2026-12-01T20:01:00Z",
-            },
-        )
+        seed_dead_letter(store, "ac-ui-dlq-1")
 
         at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15)
         at.run()
@@ -130,7 +114,7 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
         at.run()
         _click_button(at, "ops_confirm_ok")
         at.run()
-        assert store.redis.xlen(DEFAULT_DLQ_STREAM) == 0
+        assert store.redis.xlen(store.dlq_stream) == 0
 
         # 2. Branding Studio panel
         _click_button(at, "platform_nav_branding")
@@ -180,6 +164,75 @@ def test_streamlit_operations_viewer_role_gating(tmp_path, monkeypatch):
         _click_button(at, "platform_nav_governance")
         at.run()
         assert any("cannot approve access" in i.value for i in at.info)
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
+def test_streamlit_sanitized_errors_and_dynamic_default_environment(tmp_path, monkeypatch):
+    _setup_streamlit_env(tmp_path, monkeypatch)
+    try:
+        import app as streamlit_app
+        from src.ui.client import ConsoleBackendClient
+        from src.ui.overview import render_overview_panel
+
+        # 1. Dynamic default environment honors ENVIRONMENT / registry
+        monkeypatch.setenv("ENVIRONMENT", "staging")
+        assert streamlit_app._default_environment_name() == "staging"
+
+        # Falls back to first registry environment when ENVIRONMENT is not in registry
+        monkeypatch.setenv("ENVIRONMENT", "sandbox")
+        assert streamlit_app._default_environment_name() == "development"
+
+        monkeypatch.setenv("ENVIRONMENT", "development")
+
+        # 2. Overview load failure never leaks raw exception text
+        class _BrokenClient:
+            def get_overview(self, env: str):
+                raise RuntimeError("SECRET_INTERNAL_TRACE_123")
+
+        at_err = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15)
+        at_err.run()
+
+        def _boom(_self, persona: str):
+            raise RuntimeError("SENSITIVE_AUTH_DETAIL_XYZ")
+
+        monkeypatch.setattr(ConsoleBackendClient, "mock_login", _boom)
+        _click_button(at_err, "platform_persona_mock-admin")
+        at_err.run()
+        errors_text = "\n".join(e.value for e in at_err.error)
+        assert "Authentication failed" in errors_text
+        assert "SENSITIVE_AUTH_DETAIL_XYZ" not in errors_text
+
+        # Restore mock_login, verify overview & branding sanitized errors
+        monkeypatch.undo()
+        _setup_streamlit_env(tmp_path, monkeypatch)
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15)
+        at.run()
+        _click_button(at, "platform_persona_mock-admin")
+        at.run()
+
+        # Invalid hex in Branding Studio shows localized contrast warning without raw ValueError
+        _click_button(at, "platform_nav_branding")
+        at.run()
+        for ti in at.text_input:
+            if ti.key == "brand_light_paper":
+                ti.set_value("not-a-hex")
+                break
+        at.run()
+        brand_errors = "\n".join(e.value for e in at.error)
+        assert "Contrast validation warning" in brand_errors
+        assert "ValueError" not in brand_errors
+
+        # Overview unit call with failing backend logs warning and shows localized message only
+        monkeypatch.setattr(ConsoleBackendClient, "get_overview", _BrokenClient().get_overview)
+        at_ov = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15)
+        at_ov.run()
+        _click_button(at_ov, "platform_persona_mock-admin")
+        at_ov.run()
+        ov_errors = "\n".join(e.value for e in at_ov.error)
+        assert "Could not load environment overview" in ov_errors
+        assert "SECRET_INTERNAL_TRACE_123" not in ov_errors
     finally:
         clear_http_overrides()
         reset_store()

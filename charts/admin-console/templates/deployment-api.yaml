@@ -1,1 +1,0 @@
-{{- include "platform-app.deployment" (merge (dict "component" "api" "port" .Values.apiService.targetPort "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" "8010" "--workers" "1") "livenessPath" "/health/live" "readinessPath" "/health/ready") .) -}}

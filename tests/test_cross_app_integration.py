@@ -45,7 +45,9 @@ class _OutageSwitchTransport(httpx.AsyncBaseTransport):
         return await self._inner.handle_async_request(request)
 
 
-def _import_isolated_repo(repo_dir: Path, entry_module: str) -> dict[str, ModuleType]:
+def _import_isolated_repo(
+    repo_dir: Path, entry_module: str, *, runtime_modules: tuple[str, ...] = (),
+) -> dict[str, ModuleType]:
     """Import ``entry_module`` from ``repo_dir`` without colliding with ``admin-console``'s ``src`` package."""
     saved_src: dict[str, ModuleType] = {
         name: mod
@@ -60,6 +62,8 @@ def _import_isolated_repo(repo_dir: Path, entry_module: str) -> dict[str, Module
     try:
         importlib.invalidate_caches()
         importlib.import_module(entry_module)
+        for module in runtime_modules:
+            importlib.import_module(module)
         loaded = {
             name: mod
             for name, mod in sys.modules.items()
@@ -97,7 +101,7 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     portal_db = tmp_path / "portal.duckdb"
     dict_catalog_db = tmp_path / "dict_catalog.duckdb"
     dict_user_db = tmp_path / "dict_user.duckdb"
-    table_db = tmp_path / "table_data.sqlite"
+    table_snapshot = tmp_path / "table_data.duckdb"
     export_dir = tmp_path / "exports"
     console_snap = tmp_path / "admin_console_ro.duckdb"
 
@@ -161,15 +165,18 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     saved_src = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "src" or k.startswith("src.")}
     sys.modules.update(portal_mods)
     try:
-        portal_db_mod.get_connection(str(portal_db))
+        portal_runtime = portal_db_mod.get_runtime(str(portal_db))
     finally:
         for k in [n for n in list(sys.modules) if n == "src" or n.startswith("src.")]:
             sys.modules.pop(k, None)
         sys.modules.update(saved_src)
+    monkeypatch.setattr(portal_mods["src.services.demo_handoff"], "_redis", lambda: portal_runtime.redis)
     portal_app = portal_mods["src.main"].app
 
     # 2. Load real Data Dictionary FastAPI app
-    dict_mods = _import_isolated_repo(DICTIONARY_REPO, "src.api.main")
+    write_behind_module = "src.db.write_behind"
+    dict_mods = _import_isolated_repo(DICTIONARY_REPO, "src.api.main", runtime_modules=(write_behind_module,))
+    monkeypatch.setitem(sys.modules, write_behind_module, dict_mods[write_behind_module])
     dict_admin_mod = dict_mods["src.api.routers.admin"]
     dict_admin_mod._ADMIN_AUDIT_EVENTS.clear()
     dict_admin_mod._IDEMPOTENCY_CACHE.clear()
@@ -186,12 +193,12 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         environment="development",
         enable_mock_auth=True,
         warehouse_backend="synthetic",
-        state_db_path=str(table_db),
+        snapshot_path=str(table_snapshot),
         export_dir=str(export_dir),
         seed_default_policies=True,
         cursor_signing_secret="test-cross-app-cursor-secret-32-bytes!",
     )
-    table_app = table_mods["src.main"].create_app(settings=table_settings)
+    table_app = table_mods["src.main"].create_app(settings=table_settings, redis_client=InMemoryRedisClient())
 
     # 4. Wire Admin Console to the 3 real ASGI apps
     reset_store(redis_client=InMemoryRedisClient(), snapshot_path=console_snap)
@@ -261,7 +268,7 @@ def test_cross_app_scenario_1_and_2_live_aggregation_and_partial_outage(full_pla
     overview = console.get("/api/v1/console/overview?env=development", headers=_auth("mock-ops-viewer"))
     assert overview.status_code == 200
     body = overview.json()
-    assert body["overall_status"] == "healthy"
+    assert body["overall_status"] == "healthy", body["services"]
     assert len(body["services"]) == 3
 
     by_svc = {panel["service"]: panel for panel in body["services"]}

@@ -16,21 +16,23 @@ from platform_core.admin import (
 )
 from platform_core.db import ReadOnlyDuckDBManager
 from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore, utc_now_iso
+from platform_core.preferences import THEME_PREFERENCES_TABLE
 from platform_core.redis_client import (
     InMemoryRedisClient,
     RedisClient,
     get_redis_client,
 )
 from platform_core.sync_worker import (
-    DEFAULT_DLQ_STREAM,
     DatabricksSQLWarehouseSink,
     InMemoryWarehouseSink,
     PlatformSyncWorker,
+    RedisDemoWarehouseSink,
     WarehouseSink,
 )
 
 from src.config import (
     get_environment,
+    ConfigError,
     get_redis_password,
     get_redis_ssl_ca_certs,
     get_redis_url,
@@ -38,6 +40,7 @@ from src.config import (
 )
 
 AUDIT_TABLE_NAME = "console_audit_log"
+DURABLE_TABLES = (AUDIT_TABLE_NAME, THEME_PREFERENCES_TABLE)
 
 
 def sanitize_details(details: Any) -> dict[str, Any]:
@@ -82,7 +85,11 @@ class StateStore:
             else None
         )
         self.db_manager = ReadOnlyDuckDBManager(initial_snap)
-        self.outbox = WriteBehindStore(self.redis)
+        self.outbox = WriteBehindStore(
+            self.redis, stream_name=f"{key_prefix}:stream:pending_sync",
+            overlay_prefix=f"{key_prefix}:overlay", epoch_key=f"{key_prefix}:cache_epoch",
+        )
+        self.dlq_stream = f"{self.outbox.stream_name}:dlq"
         self.audit_store = AdminAuditStore(
             self.outbox,
             db_manager=self.db_manager,
@@ -114,12 +121,19 @@ class StateStore:
         sink: Optional[WarehouseSink] = None,
         consumer_name: str = "admin-console-worker-1",
     ) -> PlatformSyncWorker:
-        """Construct a ``PlatformSyncWorker`` draining ``stream:pending_sync``."""
-        resolved_sink = sink or InMemoryWarehouseSink()
+        """Construct a worker for this Console instance's outbox."""
+        if sink is None:
+            if get_environment() != "development":
+                raise ConfigError("A durable warehouse sink is required for admin-console sync.")
+            sink = RedisDemoWarehouseSink(
+                self.redis, key_prefix=f"{self.key_prefix}:demo-warehouse", tables=DURABLE_TABLES,
+            )
         return PlatformSyncWorker(
             redis_client=self.redis,
-            sink=resolved_sink,
+            sink=sink,
             outbox=self.outbox,
+            stream_name=self.outbox.stream_name,
+            dlq_stream=self.dlq_stream,
             group_name="admin-console-sync-workers",
             consumer_name=consumer_name,
         )
@@ -352,17 +366,35 @@ class StateStore:
 
     # ---- DLQ Inspection & Safe Retry --------------------------------------
 
-    def inspect_dlq(self, *, count: int = 100) -> list[dict[str, Any]]:
-        """Inspect dead-lettered write-behind outbox items in ``stream:pending_sync:dlq``."""
-        worker = self.create_sync_worker()
-        return worker.inspect_dlq(count=count)
+    @staticmethod
+    def _dlq_environment(fields: dict[str, str]) -> str | None:
+        table = fields.get("table")
+        if table == THEME_PREFERENCES_TABLE:
+            return get_environment()
+        if table == AUDIT_TABLE_NAME:
+            try:
+                return json.loads(fields.get("payload_json", "{}")).get("environment")
+            except (ValueError, AttributeError):
+                return None
+        return None
 
-    def retry_dlq_entry(self, dlq_id: str) -> Optional[dict[str, Any]]:
-        """Re-queue a dead-lettered outbox entry onto ``stream:pending_sync`` and remove from DLQ."""
-        matches = self.redis.xrange(DEFAULT_DLQ_STREAM, min=dlq_id, max=dlq_id, count=1)
+    def inspect_dlq(self, *, environment: str, count: int = 100) -> list[dict[str, Any]]:
+        """Inspect dead letters for one authorized environment."""
+        entries = self.redis.xrange(self.dlq_stream)
+        return [{"dlq_id": sid, **fields} for sid, fields in entries if self._dlq_environment(fields) == environment][:count]
+
+    def retry_dlq_entry(self, dlq_id: str, *, environment: str) -> Optional[dict[str, Any]]:
+        """Move a dead letter back to the outbox while its overlay revision is current."""
+        matches = self.redis.xrange(self.dlq_stream, min=dlq_id, max=dlq_id, count=1)
         if not matches:
             return None
         entry_id, fields = matches[0]
+        if self._dlq_environment(fields) != environment or not fields.get("revision"):
+            return None
+        overlay = self.outbox.overlay_key(fields["table"])
+        current = self.redis.hget(overlay, fields["pk_value"])
+        if not current or json.loads(current).get("_revision") != fields["revision"]:
+            return None
         requeue_fields = {
             "op": str(fields.get("op") or "upsert"),
             "table": str(fields.get("table") or ""),
@@ -374,10 +406,12 @@ class StateStore:
             "correlation_id": str(fields.get("correlation_id") or ""),
             "attempts": "0",
         }
-        if fields.get("revision"):
-            requeue_fields["revision"] = str(fields["revision"])
-        stream_id = self.redis.xadd(self.outbox.stream_name, requeue_fields)
-        self.redis.xdel(DEFAULT_DLQ_STREAM, entry_id)
+        requeue_fields["revision"] = fields["revision"]
+        stream_id = self.redis.requeue_if_current(
+            self.dlq_stream, self.outbox.stream_name, entry_id, overlay, fields["pk_value"], current, requeue_fields,
+        )
+        if stream_id is None:
+            return None
         return {
             "dlq_id": entry_id,
             "requeued_stream_id": stream_id,

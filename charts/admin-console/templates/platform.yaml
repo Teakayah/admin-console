@@ -1,0 +1,64 @@
+{{- $cfg := deepCopy .Values -}}
+{{- $app := merge (dict "Values" $cfg) . -}}
+{{- $fullname := include "platform-app.fullname" $app -}}
+{{- $apiPort := int .Values.apiService.targetPort -}}
+{{- $uiPort := int .Values.service.targetPort -}}
+{{- $_ := set $cfg.config "ADMIN_CONSOLE_API_URL" (printf "http://%s-api:%d" $fullname (int .Values.apiService.port)) -}}
+{{- $volumes := list -}}
+{{- $mounts := list -}}
+{{- if .Values.registry.existingConfigMap -}}
+{{- $_ := set $cfg.config "ENVIRONMENTS_CONFIG" "/etc/admin-console/environments.yaml" -}}
+{{- $volumes = list (dict "name" "registry" "configMap" (dict "name" .Values.registry.existingConfigMap)) -}}
+{{- $mounts = list (dict "name" "registry" "mountPath" "/etc/admin-console" "readOnly" true) -}}
+{{- end -}}
+{{- $apiValues := deepCopy $cfg -}}
+{{- $_ := set $apiValues "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.apiService.port "targetPort" $apiPort) -}}
+{{- $api := merge (dict "component" "api" "Values" $apiValues "allowedIngressComponents" (list "ui") "extraVolumes" $volumes "extraVolumeMounts" $mounts "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%d" $apiPort) "--workers" "1") "livenessPath" "/health/live" "readinessPath" "/health/ready") $app -}}
+{{- $authPath := dict "path" "/api/v1/auth" "pathType" "Prefix" "backend" (dict "service" (dict "name" (printf "%s-api" $fullname) "port" (dict "number" .Values.apiService.port))) -}}
+{{- $ui := merge (dict "component" "ui" "extraVolumes" $volumes "extraVolumeMounts" $mounts "extraIngressPaths" (list $authPath) "command" (list "streamlit" "run" "app.py" (printf "--server.port=%d" $uiPort) "--server.address=0.0.0.0" "--server.headless=true") "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health") $app -}}
+{{- $uiValues := deepCopy $cfg -}}
+{{- $_ := set $uiValues "secrets" (dict) -}}
+{{- $_ := set $ui "Values" $uiValues -}}
+{{- $workerValues := deepCopy $cfg -}}
+{{- $_ := set $workerValues "secrets" (dict) -}}
+{{- if ne .Values.environment "development" -}}
+{{- $_ := set $workerValues.config "DATABRICKS_HOST" .Values.warehouseSync.host -}}
+{{- $_ := set $workerValues.config "DATABRICKS_WAREHOUSE_ID" .Values.warehouseSync.warehouseId -}}
+{{- $_ := set $workerValues.config "WAREHOUSE_SYNC_CATALOG" .Values.warehouseSync.catalog -}}
+{{- $_ := set $workerValues.config "WAREHOUSE_SYNC_SCHEMA" .Values.warehouseSync.schema -}}
+{{- $_ := set $workerValues.secrets "WAREHOUSE_SYNC_CLIENT_ID" (dict "name" .Values.warehouseSync.credentialsSecret "key" "client-id") -}}
+{{- $_ := set $workerValues.secrets "WAREHOUSE_SYNC_CLIENT_SECRET" (dict "name" .Values.warehouseSync.credentialsSecret "key" "client-secret") -}}
+{{- end -}}
+{{- $worker := merge (dict "component" "sync-worker" "image" $cfg.image "denyIngress" true "command" (list "python" "-m" "src.worker")) $app -}}
+{{- $_ := set $worker "Values" $workerValues -}}
+{{ include "platform-app.serviceaccount" $app }}
+---
+{{ include "platform-app.configmap" $app }}
+---
+{{ include "platform-app.pvc" $app }}
+---
+{{ include "platform-app.deployment" $api }}
+---
+{{ include "platform-app.service" $api }}
+---
+{{ include "platform-app.hpa" $api }}
+---
+{{ include "platform-app.pdb" $api }}
+---
+{{ include "platform-app.networkpolicy" $api }}
+---
+{{ include "platform-app.deployment" $ui }}
+---
+{{ include "platform-app.service" $ui }}
+---
+{{ include "platform-app.hpa" $ui }}
+---
+{{ include "platform-app.pdb" $ui }}
+---
+{{ include "platform-app.networkpolicy" $ui }}
+---
+{{ include "platform-app.ingress" $ui }}
+---
+{{ include "platform-app.deployment" $worker }}
+---
+{{ if $cfg.syncWorker.enabled }}{{ include "platform-app.networkpolicy" $worker }}{{ end }}

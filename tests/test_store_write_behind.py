@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from platform_core.preferences import ThemePreferenceStore
-from platform_core.sync_worker import DEFAULT_DLQ_STREAM, InMemoryWarehouseSink
+from platform_core.sync_worker import InMemoryWarehouseSink
 
 from src.store import get_store
+from tests.conftest import seed_dead_letter
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -23,7 +24,7 @@ def test_audit_write_behind_sync_worker_and_ro_duckdb_snapshot(console_env, tmp_
         headers={**_auth("mock-service-operator"), "X-Correlation-ID": "corr-wb-1"},
     )
     assert resp.status_code == 200
-    assert store.redis.xlen("stream:pending_sync") == 1
+    assert store.redis.xlen(store.outbox.stream_name) == 1
     assert len(store.list_audit_events(correlation_id="corr-wb-1")) == 1
 
     # Drain to warehouse sink + rebuild RO DuckDB snapshot + prune overlay
@@ -39,7 +40,7 @@ def test_audit_write_behind_sync_worker_and_ro_duckdb_snapshot(console_env, tmp_
     )
     assert rebuild.table_counts["console_audit_log"] == 1
     assert rebuild.pruned_counts["console_audit_log"] == 1
-    assert store.redis.hgetall("overlay:console_audit_log") == {}
+    assert store.redis.hgetall(store.outbox.overlay_key("console_audit_log")) == {}
 
     # Read still returns the durable event from RO DuckDB snapshot
     events = store.list_audit_events(correlation_id="corr-wb-1")
@@ -51,23 +52,8 @@ def test_dlq_inspection_and_retry_rbac_and_requeue(console_env):
     client, _ = console_env
     store = get_store()
 
-    # Seed a DLQ entry in Redis stream:pending_sync:dlq
-    dlq_id = store.redis.xadd(
-        DEFAULT_DLQ_STREAM,
-        {
-            "op": "upsert",
-            "table": "console_audit_log",
-            "pk_field": "event_id",
-            "pk_value": "ac-dlq-1",
-            "payload_json": '{"event_id": "ac-dlq-1"}',
-            "updated_at": "2026-12-01T20:00:00Z",
-            "actor": "ops@research-org.ca",
-            "correlation_id": "corr-dlq-1",
-            "attempts": "3",
-            "error": "Warehouse timeout",
-            "failed_at": "2026-12-01T20:01:00Z",
-        },
-    )
+    dlq_id = seed_dead_letter(store, "ac-dlq-1")
+    hidden_id = seed_dead_letter(store, "ac-dlq-staging", environment="staging")
 
     # operations_viewer can inspect DLQ, cannot retry
     view = client.get("/api/v1/console/dlq?env=development", headers=_auth("mock-ops-viewer"))
@@ -87,11 +73,31 @@ def test_dlq_inspection_and_retry_rbac_and_requeue(console_env):
         headers={**_auth("mock-service-operator"), "Idempotency-Key": "idem-dlq-1"},
     )
     assert retried.status_code == 200
-    assert store.redis.xlen(DEFAULT_DLQ_STREAM) == 0
+    assert store.redis.xlen(store.dlq_stream) == 1
+    assert store.retry_dlq_entry(hidden_id, environment="development") is None
     # Requeued DLQ item + outbox.dlq_retry audit event
-    assert store.redis.xlen("stream:pending_sync") == 2
-    entries = store.redis.xrange("stream:pending_sync")
-    assert any(fields.get("pk_value") == "ac-dlq-1" for _sid, fields in entries)
+    requeued = retried.json()["downstream_result"]["requeued_stream_id"]
+    assert store.redis.xrange(store.outbox.stream_name, min=requeued, max=requeued)[0][1]["pk_value"] == "ac-dlq-1"
+    replay = client.post(
+        f"/api/v1/console/actions/dlq/{dlq_id}/retry?env=development",
+        headers={**_auth("mock-service-operator"), "Idempotency-Key": "idem-dlq-1"},
+    )
+    assert replay.json()["idempotent_replay"] is True
+
+
+def test_dead_letter_retry_keeps_a_newer_preference(console_env):
+    store = get_store()
+    prefs = ThemePreferenceStore(store.outbox, store.db_manager, principal_id="operator")
+    prefs.save("dark")
+    worker = store.create_sync_worker(sink=InMemoryWarehouseSink(fail_pks={"operator"}))
+    for _ in range(3):
+        worker.drain_once()
+    failed = worker.inspect_dlq()[0]["dlq_id"]
+
+    prefs.save("light")
+    assert store.retry_dlq_entry(failed, environment="development") is None
+    assert prefs.load() == "light"
+    assert store.redis.xlen(store.dlq_stream) == 1
 
 
 def test_theme_preference_store_roundtrip(console_env):

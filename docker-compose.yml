@@ -1,80 +1,93 @@
+x-console-build: &console-build
+  context: .
+  additional_contexts:
+    platform_common: ${PLATFORM_COMMON_SOURCE:-../data-platform-common}
+
+x-console-env: &console-env
+  ENVIRONMENT: development
+  ENABLE_MOCK_AUTH: "true"
+  AIRGAPPED_MODE: "true"
+  REDIS_URL: redis://redis:6379/0
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-dev-redis-secret}
+  SNAPSHOT_DB_PATH: /var/data/snapshots/admin_console_ro.duckdb
+
+x-restricted: &restricted
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
   redis:
     image: redis:7.4-alpine
     command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-dev-redis-secret}"]
-    ports:
-      - "6379:6379"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-dev-redis-secret}
     volumes:
       - admin_console_redis:/data
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
 
   admin-console-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    <<: *restricted
+    image: admin-console:local
+    build: *console-build
     ports:
-      - "8010:8010"
+      - "127.0.0.1:8010:8010"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     environment:
-      ENVIRONMENT: development
-      ENABLE_MOCK_AUTH: "true"
-      AIRGAPPED_MODE: "true"
-      PORT: "8010"
-      REDIS_URL: redis://:dev-redis-secret@redis:6379/0
-      STATE_SIGNING_KEY: dev-only-ephemeral-signing-key-change-in-production
+      <<: *console-env
       ALLOWED_ORIGINS: http://localhost:8501,http://localhost:8010
       ENVIRONMENTS_CONFIG: /app/environments.example.yaml
-      SNAPSHOT_DB_PATH: /var/data/snapshots/admin_console_ro.duckdb
-    volumes:
-      - admin_console_snapshots:/var/data/snapshots
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-
-  admin-console-ui:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    command:
-      - streamlit
-      - run
-      - app.py
-      - --server.port=8501
-      - --server.address=0.0.0.0
-      - --server.headless=true
-    ports:
-      - "8501:8501"
-    depends_on:
-      - admin-console-api
-      - redis
-    environment:
-      ENVIRONMENT: development
-      ENABLE_MOCK_AUTH: "true"
-      AIRGAPPED_MODE: "true"
-      ADMIN_CONSOLE_API_URL: http://admin-console-api:8010
-      REDIS_URL: redis://:dev-redis-secret@redis:6379/0
-      ENVIRONMENTS_CONFIG: /app/environments.example.yaml
-      SNAPSHOT_DB_PATH: /var/data/snapshots/admin_console_ro.duckdb
     volumes:
       - admin_console_snapshots:/var/data/snapshots:ro
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8010/health/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 8
+
+  admin-console-ui:
+    <<: *restricted
+    image: admin-console:local
+    pull_policy: never
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      admin-console-api:
+        condition: service_healthy
+    environment:
+      <<: *console-env
+      ADMIN_CONSOLE_API_URL: http://admin-console-api:8010
+      ENVIRONMENTS_CONFIG: /app/environments.example.yaml
+    volumes:
+      - admin_console_snapshots:/var/data/snapshots:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 8
+
+  admin-console-sync:
+    <<: *restricted
+    image: admin-console:local
+    pull_policy: never
+    command: ["python", "-m", "src.worker"]
+    depends_on:
+      admin-console-api:
+        condition: service_healthy
+    environment: *console-env
+    volumes:
+      - admin_console_snapshots:/var/data/snapshots
 
 volumes:
   admin_console_redis:

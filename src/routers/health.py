@@ -23,6 +23,8 @@ async def readiness():
         store = get_store()
         if not store.redis.ping():
             raise RuntimeError("Redis ping returned False")
+        if get_environment() != "development" and store.db_manager.snapshot_path is None and not store.reload_snapshot():
+            raise RuntimeError("The audit snapshot has not been published yet.")
         store.list_audit_events(limit=1)
     except Exception as exc:
         raise HTTPException(

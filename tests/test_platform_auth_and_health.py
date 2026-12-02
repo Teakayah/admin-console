@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -13,7 +12,7 @@ from fastapi import HTTPException, Request
 from src import platform_auth
 from src.auth import AuthenticatedUser
 from src.config import EnvironmentConfig
-from src.http_client import clear_http_overrides, register_service_transport, set_http_client_factory
+from src.http_client import clear_http_overrides, register_service_transport
 from src.store import get_store
 
 
@@ -219,3 +218,118 @@ def test_atomic_idempotency_in_progress_reservation_conflict(console_env):
     )
     assert resp.status_code == 409
     assert "already in progress" in resp.json()["detail"]
+
+
+def test_correlation_helpers_and_worker_lifecycle(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace as _NS
+
+    from platform_core.redis_client import InMemoryRedisClient
+    from platform_core.sync_worker import WarehouseUnavailable
+
+    from src import worker as worker_mod
+    from src.correlation import get_request_correlation_id, resolve_correlation_id
+    from src.store import StateStore, reset_store
+
+    # 1. Correlation helpers
+    assert resolve_correlation_id("corr-valid_1.0") == "corr-valid_1.0"
+    generated = resolve_correlation_id("bad value with spaces")
+    assert generated and generated != "bad value with spaces"
+
+    req = _make_request(headers={"X-Correlation-ID": "hdr-cid-99"})
+    assert get_request_correlation_id(req) == "hdr-cid-99"
+    assert get_request_correlation_id(req) == "hdr-cid-99"
+
+    # 2. Worker build_worker in development vs production
+    snap = tmp_path / "worker_snap.duckdb"
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    for name in (
+        "WAREHOUSE_SYNC_CATALOG",
+        "WAREHOUSE_SYNC_SCHEMA",
+        "DATABRICKS_HOST",
+        "DATABRICKS_WAREHOUSE_ID",
+        "WAREHOUSE_SYNC_CLIENT_ID",
+        "WAREHOUSE_SYNC_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    store = StateStore(redis_client=InMemoryRedisClient(), snapshot_path=snap)
+    try:
+        dev_w = worker_mod.build_worker(store)
+        assert dev_w is not None
+
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        monkeypatch.setenv("WAREHOUSE_SYNC_CATALOG", "main")
+        monkeypatch.setenv("WAREHOUSE_SYNC_SCHEMA", "admin_console")
+        monkeypatch.setenv("DATABRICKS_HOST", "https://adb.azuredatabricks.net")
+        monkeypatch.setenv("DATABRICKS_WAREHOUSE_ID", "wh-123")
+        monkeypatch.setenv("WAREHOUSE_SYNC_CLIENT_ID", "sp-id")
+        monkeypatch.setenv("WAREHOUSE_SYNC_CLIENT_SECRET", "sp-secret")
+        captured: dict[str, str] = {}
+
+        def _fake_from_sp(**kwargs):
+            captured.update(kwargs)
+            return _NS(catalog=kwargs["catalog"])
+
+        monkeypatch.setattr(
+            worker_mod.DatabricksSQLWarehouseSink,
+            "from_service_principal",
+            staticmethod(_fake_from_sp),
+        )
+        prod_w = worker_mod.build_worker(store)
+        assert prod_w.sink.catalog == "main"
+        assert captured["host"] == "https://adb.azuredatabricks.net"
+        assert captured["warehouse_id"] == "wh-123"
+    finally:
+        store.close()
+
+    # 3. Worker main --once and transient error deferral in loop
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    for name in (
+        "WAREHOUSE_SYNC_CATALOG",
+        "WAREHOUSE_SYNC_SCHEMA",
+        "DATABRICKS_HOST",
+        "DATABRICKS_WAREHOUSE_ID",
+        "WAREHOUSE_SYNC_CLIENT_ID",
+        "WAREHOUSE_SYNC_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SNAPSHOT_DB_PATH", str(snap))
+    reset_store(redis_client=InMemoryRedisClient(), snapshot_path=snap)
+    get_store().record_audit_event(
+        correlation_id="cid-w1",
+        environment="development",
+        actor_email="ops@example.test",
+        actor_role="service_operator",
+        action="sync",
+        resource="catalog",
+        outcome="success",
+    )
+    monkeypatch.setattr(sys, "argv", ["src.worker", "--once", "--poll-interval", "0.1"])
+    worker_mod.main()
+    assert snap.is_file()
+
+    # Transient WarehouseUnavailable in non-once mode defers cleanly without crashing
+    reset_store(redis_client=InMemoryRedisClient(), snapshot_path=snap)
+
+    class _FakeEvent:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def is_set(self) -> bool:
+            return self.calls >= 1
+
+        def set(self) -> None:
+            self.calls = 99
+
+        def wait(self, _timeout: float) -> None:
+            self.calls += 1
+
+    fake_worker = _NS(
+        drain_once=lambda: (_ for _ in ()).throw(WarehouseUnavailable("offline")),
+        rebuild_ro_snapshot=lambda *a, **k: None,
+    )
+    monkeypatch.setattr(worker_mod, "build_worker", lambda _s: fake_worker)
+    monkeypatch.setattr(worker_mod.threading, "Event", _FakeEvent)
+    monkeypatch.setattr(sys, "argv", ["src.worker", "--poll-interval", "0.1"])
+    worker_mod.main()
+    reset_store()

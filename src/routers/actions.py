@@ -698,13 +698,13 @@ async def list_dlq_entries(
 ):
     """Inspect dead-lettered write-behind outbox items in ``stream:pending_sync:dlq``."""
     cid = get_request_correlation_id(request)
-    resolve_and_validate_target_env(
+    env_cfg = resolve_and_validate_target_env(
         env_param=env,
         header_target_env=None,
         user=user,
         required_role="operations_viewer",
     )
-    entries = get_store().inspect_dlq(count=limit)
+    entries = get_store().inspect_dlq(environment=env_cfg.name, count=limit)
     sanitized = [
         {
             "dlq_id": e.get("dlq_id"),
@@ -719,7 +719,7 @@ async def list_dlq_entries(
         }
         for e in entries
     ]
-    return {"environment": env, "correlation_id": cid, "entries": sanitized}
+    return {"environment": env_cfg.name, "correlation_id": cid, "entries": sanitized}
 
 
 @router.post("/actions/dlq/{dlq_id}/retry", response_model=ActionDispatchResult)
@@ -747,9 +747,12 @@ async def retry_dlq_entry(
         required_role="service_operator",
     )
     store = get_store()
+    ran = False
 
     def _run_dlq_retry() -> tuple[int, dict[str, Any]]:
-        requeued = store.retry_dlq_entry(dlq_id)
+        nonlocal ran
+        ran = True
+        requeued = store.retry_dlq_entry(dlq_id, environment=env_cfg.name)
         if requeued is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -777,19 +780,6 @@ async def retry_dlq_entry(
         )
         return 200, res.model_dump()
 
-    if idempotency_key:
-        already_cached = store.idempotency.check(
-            actor=user.oid,
-            action=f"dlq.retry:{env_cfg.name}",
-            idempotency_key=idempotency_key,
-            payload={"dlq_id": dlq_id},
-        )
-        if already_cached is not None:
-            cached_resp = dict(already_cached["body"])
-            cached_resp["idempotent_replay"] = True
-            cached_resp["correlation_id"] = cid
-            return ActionDispatchResult(**cached_resp)
-
     outcome = store.idempotency.execute(
         _run_dlq_retry,
         actor=user.oid,
@@ -797,4 +787,4 @@ async def retry_dlq_entry(
         idempotency_key=idempotency_key,
         payload={"dlq_id": dlq_id},
     )
-    return ActionDispatchResult(**outcome["body"])
+    return ActionDispatchResult(**{**outcome["body"], "idempotent_replay": not ran, "correlation_id": cid})

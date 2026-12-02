@@ -10,7 +10,7 @@
 
 ## 2. Write-Behind Outbox & DLQ Recovery
 
-- Durable audit and preference mutations write to Redis overlays and `stream:pending_sync` before asynchronous SQL Warehouse sync.
+- Audit and preference mutations write to the Console's Redis overlay and `ac:stream:pending_sync` before warehouse sync. The Operations panel shows dead letters for the authorized target environment and retries the current write revision.
 - In **Operations → Write-Behind Outbox — Dead-Letter Queue (DLQ)**, operators with `operations_viewer` can inspect failed items in `stream:pending_sync:dlq`, and `service_operator` / `admin` can click **Retry DLQ Entry** (with confirmation dialog and `Idempotency-Key`) to re-queue the entry onto `stream:pending_sync`.
 
 ## 3. Safe Retry & Idempotency

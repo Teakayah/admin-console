@@ -625,3 +625,15 @@ def console_env(tmp_path, monkeypatch):
     clear_http_overrides()
     reset_store()
     reset_jwks_cache()
+
+
+def seed_dead_letter(store, event_id: str, *, environment: str = "development") -> str:
+    from platform_core.sync_worker import InMemoryWarehouseSink
+
+    store.outbox.write_upsert(
+        "console_audit_log", "event_id", {"event_id": event_id, "environment": environment},
+    )
+    worker = store.create_sync_worker(sink=InMemoryWarehouseSink(fail_pks={event_id}))
+    for _ in range(3):
+        worker.drain_once()
+    return next(entry["dlq_id"] for entry in worker.inspect_dlq() if entry["pk_value"] == event_id)

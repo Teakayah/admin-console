@@ -64,6 +64,10 @@ ingress:
 
 replicas: 2
 
+resources:
+  requests: {cpu: 150m, memory: 256Mi}
+  limits: {cpu: "1", memory: 768Mi}
+
 hpa:
   enabled: true
   minReplicas: 2
@@ -109,10 +113,16 @@ redis:
 syncWorker:
   enabled: true
   replicas: 1
-  image:
-    repository: ghcr.io/org/admin-console
-    tag: "2.0.0"
-    digest: ""
+
+registry:
+  existingConfigMap: admin-console-environments
+
+warehouseSync:
+  host: ""
+  warehouseId: ""
+  catalog: ""
+  schema: ""
+  credentialsSecret: admin-console-warehouse-sync
 
 config:
   LOG_LEVEL: INFO
@@ -124,11 +134,9 @@ config:
   DOWNSTREAM_ACTION_TIMEOUT_SECONDS: "10.0"
   ALLOWED_ORIGINS: "https://admin-console.internal"
   ADMIN_CONSOLE_REDIRECT_URI: "https://admin-console.internal/api/v1/auth/callback"
+  PLATFORM_AUTH_ENABLED: "true"
 
 secrets:
   ADMIN_CONSOLE_CLIENT_SECRET:
     name: admin-console-secrets
     key: ADMIN_CONSOLE_CLIENT_SECRET
-  STATE_SIGNING_KEY:
-    name: admin-console-secrets
-    key: STATE_SIGNING_KEY

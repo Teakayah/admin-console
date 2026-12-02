@@ -1,7 +1,7 @@
 """Overview panel: service health, sync freshness, backlog metrics, partial-outage isolation."""
 from __future__ import annotations
 
-from typing import Any
+import logging
 
 import streamlit as st
 from platform_ui.chrome import render_status_card
@@ -9,9 +9,7 @@ from platform_ui.i18n import format_number_locale
 
 from src.ui.client import ConsoleBackendClient, translate
 
-
-def _extract_error(resp_or_exc: Any) -> str:
-    return str(resp_or_exc)
+logger = logging.getLogger(__name__)
 
 
 def render_overview_panel(
@@ -30,7 +28,8 @@ def render_overview_panel(
     try:
         overview = client.get_overview(env_name)
     except Exception as exc:
-        st.error(f"{translate('overview.load_error', locale=locale)} ({_extract_error(exc)})")
+        logger.warning("Failed to load overview for env '%s' (%s)", env_name, type(exc).__name__)
+        st.error(translate("overview.load_error", locale=locale))
         return
 
     overall = str(overview.get("overall_status") or "unavailable")

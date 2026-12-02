@@ -1,3 +1,0 @@
-{{- include "platform-app.service" (merge (dict "component" "ui") .) -}}
----
-{{- include "platform-app.service" (merge (dict "component" "api" "Values" (merge (dict "service" (dict "enabled" .Values.service.enabled "type" .Values.service.type "port" .Values.apiService.port "targetPort" .Values.apiService.targetPort)) .Values)) .) -}}

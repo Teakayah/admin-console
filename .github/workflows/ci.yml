@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, feat/common-platform]
   pull_request:
-    branches: [main]
+    branches: [main, feat/common-platform]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,10 +15,15 @@ permissions:
 
 jobs:
   python-ci:
-    uses: org/data-platform-common/.github/workflows/reusable-python-ci.yml@main
+    uses: Teakayah/data-platform-common/.github/workflows/reusable-python-ci.yml@feat/common-platform
     with:
       python-version: "3.11"
-      requirements-file: "requirements.txt"
+      requirements-file: "requirements-dev.txt"
       bandit-targets: "src app.py"
       locale-dir: "locale"
       pytest-args: "tests/ --ignore=tests/test_cross_app_integration.py -q"
+      live-redis: true
+      platform-common-repository: Teakayah/data-platform-common
+      platform-common-ref: feat/common-platform
+    secrets:
+      PLATFORM_COMMON_TOKEN: ${{ secrets.PLATFORM_COMMON_TOKEN }}

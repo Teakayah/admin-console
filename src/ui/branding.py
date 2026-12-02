@@ -1,6 +1,7 @@
 """Branding Studio panel: preview, WCAG contrast status, publish, restore, reset."""
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -10,6 +11,8 @@ from platform_ui.tokens import contrast_ratio, validate_palette_contrast
 
 from src.config import DEFAULT_BRAND_PROFILE, DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
 from src.ui.client import ConsoleBackendClient, translate
+
+logger = logging.getLogger(__name__)
 
 
 def _extract_error(resp) -> str:
@@ -187,7 +190,8 @@ def render_branding_panel(
         else:
             st.success(translate("branding.preview_passed", locale=locale))
     except ValueError as exc:
-        st.error(translate("branding.action_error", locale=locale, detail=str(exc)))
+        logger.warning("Invalid brand color value during contrast check (%s)", type(exc).__name__)
+        st.error(translate("branding.preview_failed", locale=locale))
 
     payload = {
         "company_name": company_name.strip() or "Data Platform",

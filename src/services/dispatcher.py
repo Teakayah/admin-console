@@ -133,8 +133,7 @@ async def dispatch_mutating_action(
 
     def _release_reservation() -> None:
         if idem_redis_key and idem_reservation:
-            if store.redis.get(idem_redis_key) == idem_reservation:
-                store.redis.delete(idem_redis_key)
+            store.redis.execute_if_value(idem_redis_key, idem_reservation, lambda pipe: pipe.delete(idem_redis_key))
 
     base_url = env_cfg.service_url(service_key)
     headers: dict[str, str] = {

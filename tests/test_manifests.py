@@ -59,6 +59,11 @@ def test_helm_values_match_schema_and_platform_app_standards():
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(instance=bad_worker, schema=schema)
 
+    unsafe_ingress = copy.deepcopy(values)
+    unsafe_ingress["ingress"]["privateCidrs"] = ["0.0.0.0/0"]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(instance=unsafe_ingress, schema=schema)
+
 
 def test_chart_templates_delegate_to_platform_app_and_legacy_dirs_removed():
     assert not (BASE_DIR / "k8s").exists()
@@ -75,6 +80,7 @@ def test_chart_templates_delegate_to_platform_app_and_legacy_dirs_removed():
         "platform-app.pdb",
         "platform-app.configmap",
         "platform-app.serviceaccount",
+        '"allowedIngressComponents" (list "ui")',
     ):
         assert expected in rendered_refs
 

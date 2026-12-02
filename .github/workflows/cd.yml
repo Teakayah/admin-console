@@ -14,6 +14,10 @@ on:
         options:
           - staging
           - production
+      deploy:
+        description: Deploy the scanned release to Kubernetes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,14 +26,16 @@ permissions:
 
 jobs:
   helm-cd:
-    uses: org/data-platform-common/.github/workflows/reusable-helm-cd.yml@main
+    uses: Teakayah/data-platform-common/.github/workflows/reusable-helm-cd.yml@feat/common-platform
     with:
       chart-path: "charts/admin-console"
-      values-file: "values.yaml"
+      values-file: ${{ vars.ADMIN_CONSOLE_HELM_VALUES || 'values.yaml' }}
       dockerfile: "Dockerfile"
-      image-repository: "ghcr.io/${{ github.repository }}"
+      image-repository: ${{ vars.ADMIN_CONSOLE_IMAGE || 'ghcr.io/teakayah/admin-console' }}
       release-name: "admin-console"
       namespace: "platform-admin"
       environment: ${{ inputs.environment || 'staging' }}
-      deploy: false
+      deploy: ${{ inputs.deploy || false }}
+      platform-common-repository: Teakayah/data-platform-common
+      platform-common-ref: feat/common-platform
     secrets: inherit

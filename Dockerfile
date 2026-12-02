@@ -4,9 +4,12 @@ ARG PYTHON_IMAGE=python:3.11-slim
 FROM ${PYTHON_IMAGE} AS builder
 WORKDIR /build
 COPY requirements.txt .
+COPY --from=platform_common /packages/platform-core ./platform-core
+COPY --from=platform_common /packages/platform-ui ./platform-ui
+COPY --from=platform_common /constraints/platform-constraints.txt ./platform-constraints.txt
 RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+    /opt/venv/bin/pip install --no-cache-dir -c platform-constraints.txt -r requirements.txt ./platform-core ./platform-ui
 
 FROM ${PYTHON_IMAGE} AS runtime
 
@@ -20,6 +23,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STREAMLIT_SERVER_PORT=8501 \
     STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
     STREAMLIT_SERVER_HEADLESS=true \
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS=false \
     SNAPSHOT_DB_PATH=/var/data/snapshots/admin_console_ro.duckdb
 
 WORKDIR /app
@@ -30,6 +34,7 @@ RUN groupadd -g 10001 appgroup && \
 COPY --from=builder /opt/venv /opt/venv
 COPY app.py ./app.py
 COPY src ./src
+COPY scripts/migrate_audit.py ./scripts/migrate_audit.py
 COPY locale ./locale
 COPY environments.example.yaml ./environments.example.yaml
 
@@ -43,11 +48,5 @@ CMD ["sh", "-c", "exec uvicorn src.main:app --host 0.0.0.0 --port \"${PORT:-8010
 
 # Build with --target platform-auth --build-context platform_common=../data-platform-common.
 FROM runtime AS platform-auth
-USER root
-COPY --from=platform_common /packages/platform-core /tmp/platform-core
-COPY --from=platform_common /packages/platform-ui /tmp/platform-ui
-RUN /opt/venv/bin/pip install --no-cache-dir /tmp/platform-core /tmp/platform-ui && \
-    rm -rf /tmp/platform-core /tmp/platform-ui
-USER 10001:10001
 
 FROM runtime AS default

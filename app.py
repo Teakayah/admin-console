@@ -1,8 +1,9 @@
 """Streamlit entrypoint for the Internal Admin Console built on ``platform-ui``."""
 from __future__ import annotations
 
-import os
+import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 import streamlit as st
 from platform_ui.chrome import (
@@ -10,8 +11,9 @@ from platform_ui.chrome import (
     render_header,
     render_signin_view,
 )
-from platform_ui.theme import DEFAULT_BRAND_PROFILE, inject_theme_css, normalize_brand_profile
+from platform_ui.theme import DEFAULT_BRAND_PROFILE, get_theme_mode, inject_theme_css, normalize_brand_profile
 
+from src.config import get_environment, get_redirect_uri, load_environments_registry
 from src.ui.audit import render_audit_panel
 from src.ui.branding import render_branding_panel
 from src.ui.client import (
@@ -24,11 +26,27 @@ from src.ui.governance import render_governance_panel
 from src.ui.operations import render_operations_panel
 from src.ui.overview import render_overview_panel
 
+logger = logging.getLogger(__name__)
+
+
+def _default_environment_name() -> str:
+    """Resolve initial target environment from ``ENVIRONMENT`` or the configured registry."""
+    current = get_environment()
+    try:
+        registry = load_environments_registry()
+    except Exception:
+        return current
+    if current in registry:
+        return current
+    if registry:
+        return next(iter(registry.keys()))
+    return current
+
 
 def _get_backend_client() -> ConsoleBackendClient:
     client = st.session_state.get("_ac_backend_client")
     if client is None:
-        client = ConsoleBackendClient()
+        client = ConsoleBackendClient(browser_cookies=st.context.cookies)
         st.session_state["_ac_backend_client"] = client
     return client
 
@@ -56,7 +74,7 @@ def main() -> None:
     if "ac_tab" not in st.session_state:
         st.session_state["ac_tab"] = "overview"
     if "ac_env" not in st.session_state:
-        st.session_state["ac_env"] = "development"
+        st.session_state["ac_env"] = _default_environment_name()
 
     locale: str = st.session_state["ac_locale"]
     env_name: str = st.session_state["ac_env"]
@@ -71,17 +89,19 @@ def main() -> None:
     )
 
     brand_profile = _resolve_brand_profile(client, env_name)
-    inject_theme_css(brand_profile, theme_preferences=theme_prefs)
+    theme_mode = get_theme_mode(brand_profile["default_theme_mode"], preferences=theme_prefs)
+    inject_theme_css(brand_profile, theme_mode=theme_mode)
 
     if not user:
         header_state = render_header(
             app_title=translate("app.title", locale=locale),
             brand_profile=brand_profile,
             locale=locale,
+            theme_mode=theme_mode,
             theme_preferences=theme_prefs,
             inject_observer=False,
         )
-        if header_state["locale"] != locale:
+        if header_state["locale"] != locale or header_state["theme_mode"] != theme_mode:
             st.session_state["ac_locale"] = header_state["locale"]
             st.rerun()
 
@@ -89,8 +109,8 @@ def main() -> None:
         st.markdown(f"### {translate('auth.headline', locale=locale)}")
         st.write(translate("auth.subcopy", locale=locale))
 
-        auth_base = os.environ.get("ADMIN_CONSOLE_API_URL", "").rstrip("/")
-        auth_url = f"{auth_base}/api/v1/auth/login" if session_status.get("entra_configured") else None
+        redirect = urlsplit(get_redirect_uri())
+        auth_url = f"{redirect.scheme}://{redirect.netloc}/api/v1/auth/login" if session_status.get("entra_configured") else None
         if not session_status.get("entra_configured"):
             st.info(translate("auth.entra_unconfigured", locale=locale))
 
@@ -114,7 +134,8 @@ def main() -> None:
                 st.session_state["ac_tab"] = "overview"
                 st.rerun()
             except Exception as exc:
-                st.error(f"{translate('auth.sign_in_error', locale=locale)} ({exc})")
+                logger.warning("Mock sign-in failed (%s)", type(exc).__name__)
+                st.error(translate("auth.sign_in_error", locale=locale))
 
         render_footer(locale=locale, extra_text=translate("app.title", locale=locale))
         return
@@ -136,6 +157,7 @@ def main() -> None:
         nav_tabs=nav_tabs,
         active_tab=st.session_state["ac_tab"],
         locale=locale,
+        theme_mode=theme_mode,
         theme_preferences=theme_prefs,
         user_email=str(user.get("email") or ""),
         user_role=role_label,
@@ -149,7 +171,7 @@ def main() -> None:
         st.session_state.pop("gov_pending_confirm", None)
         st.rerun()
 
-    if header_state["locale"] != locale:
+    if header_state["locale"] != locale or header_state["theme_mode"] != theme_mode:
         st.session_state["ac_locale"] = header_state["locale"]
         st.rerun()
 
