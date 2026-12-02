@@ -1,10 +1,11 @@
-"""Pluggable httpx AsyncClient factory for downstream calls and deterministic ASGI testing."""
+"""Pluggable httpx AsyncClient factory backed by platform_core.http_client."""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Callable, Optional
 
 import httpx
+from platform_core.http_client import create_async_client
 
 HttpClientFactory = Callable[[float], httpx.AsyncClient]
 
@@ -23,6 +24,16 @@ def register_service_transport(
 ) -> None:
     """Bind an ``httpx.AsyncBaseTransport`` (such as ``httpx.ASGITransport``) to a base URL."""
     _service_transports[base_url.rstrip("/")] = transport
+
+
+def get_service_transport(base_url: str) -> Optional[httpx.AsyncBaseTransport]:
+    """Return a registered ASGI/mock transport for ``base_url`` if any."""
+    return _service_transports.get(base_url.rstrip("/"))
+
+
+def get_custom_client_factory() -> Optional[HttpClientFactory]:
+    """Return the active custom ``httpx.AsyncClient`` factory if registered."""
+    return _custom_factory
 
 
 def clear_http_overrides() -> None:
@@ -49,9 +60,9 @@ async def get_async_client(
 
     norm_url = (base_url or "").rstrip("/")
     transport = _service_transports.get(norm_url)
-    async with httpx.AsyncClient(
-        base_url=norm_url if norm_url else "",
-        transport=transport,
+    async with create_async_client(
+        base_url=norm_url,
         timeout=timeout,
+        transport=transport,
     ) as client:
         yield client

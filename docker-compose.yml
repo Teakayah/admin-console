@@ -1,20 +1,73 @@
 services:
-  admin-console:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-dev-redis-secret}"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - admin_console_redis:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  admin-console-api:
     build:
       context: .
       dockerfile: Dockerfile
     ports:
       - "8010:8010"
+    depends_on:
+      - redis
     environment:
       ENVIRONMENT: development
       ENABLE_MOCK_AUTH: "true"
+      AIRGAPPED_MODE: "true"
       PORT: "8010"
+      REDIS_URL: redis://:dev-redis-secret@redis:6379/0
       STATE_SIGNING_KEY: dev-only-ephemeral-signing-key-change-in-production
-      ALLOWED_ORIGINS: http://localhost:8010
+      ALLOWED_ORIGINS: http://localhost:8501,http://localhost:8010
       ENVIRONMENTS_CONFIG: /app/environments.example.yaml
-      STATE_DB_PATH: /data/admin_console.sqlite
+      SNAPSHOT_DB_PATH: /var/data/snapshots/admin_console_ro.duckdb
     volumes:
-      - admin_console_data:/data
+      - admin_console_snapshots:/var/data/snapshots
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  admin-console-ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - streamlit
+      - run
+      - app.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+    ports:
+      - "8501:8501"
+    depends_on:
+      - admin-console-api
+      - redis
+    environment:
+      ENVIRONMENT: development
+      ENABLE_MOCK_AUTH: "true"
+      AIRGAPPED_MODE: "true"
+      ADMIN_CONSOLE_API_URL: http://admin-console-api:8010
+      REDIS_URL: redis://:dev-redis-secret@redis:6379/0
+      ENVIRONMENTS_CONFIG: /app/environments.example.yaml
+      SNAPSHOT_DB_PATH: /var/data/snapshots/admin_console_ro.duckdb
+    volumes:
+      - admin_console_snapshots:/var/data/snapshots:ro
     read_only: true
     tmpfs:
       - /tmp
@@ -24,4 +77,5 @@ services:
       - ALL
 
 volumes:
-  admin_console_data:
+  admin_console_redis:
+  admin_console_snapshots:

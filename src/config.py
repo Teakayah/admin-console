@@ -10,6 +10,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
+from platform_core.config import (
+    ConfigError,
+    get_environment,
+    get_redis_url,
+    is_airgapped_mode,
+    is_mock_auth_enabled,
+)
+from platform_core.middleware import build_cors_origins
+from platform_ui.theme import DEFAULT_BRAND_PROFILE
+from platform_ui.tokens import DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
 
 logger = logging.getLogger(__name__)
 
@@ -26,81 +36,13 @@ VALID_ROLES = (
 _EPHEMERAL_DEV_KEY = secrets.token_bytes(32)
 _DEV_DEFAULT_KEY = "dev-only-ephemeral-signing-key-change-in-production"
 
-DEFAULT_LIGHT_TOKENS: dict[str, str] = {
-    "paper": "#FAF7F0",
-    "paper_deep": "#F2EDE1",
-    "paper_ink": "#E8E1D0",
-    "ink": "#14110C",
-    "ink_90": "#2A2620",
-    "ink_80": "#3D3830",
-    "ink_60": "#6B645A",
-    "ink_40": "#6E675C",
-    "ink_20": "#C9C2B4",
-    "ink_10": "#DCD6C8",
-    "border_control": "#857D72",
-    "accent": "#B8362A",
-    "accent_ink": "#8C271E",
-    "accent_wash": "#F3DFD9",
-    "forest": "#3F5E3A",
-    "forest_wash": "#E3E9DE",
-    "ochre": "#9A6D1C",
-    "ochre_wash": "#F0E5CC",
-    "deepblue": "#2B4A6B",
-    "deepblue_wash": "#DDE4EC",
-}
-
-DEFAULT_DARK_TOKENS: dict[str, str] = {
-    "paper": "#161412",
-    "paper_deep": "#201D19",
-    "paper_ink": "#2D2923",
-    "ink": "#F5F1E8",
-    "ink_90": "#E5DFD3",
-    "ink_80": "#D3CBBF",
-    "ink_60": "#B2A99B",
-    "ink_40": "#9E9587",
-    "ink_20": "#474139",
-    "ink_10": "#332E28",
-    "border_control": "#8A8175",
-    "accent": "#E36B5E",
-    "accent_ink": "#F08C81",
-    "accent_wash": "#3B201D",
-    "forest": "#7FB377",
-    "forest_wash": "#1F2E1D",
-    "ochre": "#E0B256",
-    "ochre_wash": "#332917",
-    "deepblue": "#7FA6CC",
-    "deepblue_wash": "#1D2A38",
-}
-
-DEFAULT_BRAND_PROFILE: dict[str, Any] = {
-    "version": 1,
-    "company_name": "Data Platform",
-    "logo_url": "/logo-mark.svg",
-    "logo_alt_en": "Company logo",
-    "logo_alt_fr": "Logo de l'entreprise",
-    "default_theme_mode": "system",
-    "light_tokens": DEFAULT_LIGHT_TOKENS,
-    "dark_tokens": DEFAULT_DARK_TOKENS,
-    "published_by": "system",
-    "published_at": "2026-12-01T00:00:00Z",
-}
-
-
-def get_environment() -> str:
-    """Return normalized runtime environment name (default ``development``)."""
-    return (os.environ.get("ENVIRONMENT") or "development").strip().lower()
-
-
-def is_mock_auth_enabled() -> bool:
-    """Return True ONLY when running in ``development`` and ``ENABLE_MOCK_AUTH=true``."""
-    return (
-        get_environment() == "development"
-        and os.environ.get("ENABLE_MOCK_AUTH", "false").strip().lower() == "true"
-    )
-
 
 def platform_auth_enabled() -> bool:
-    return not is_mock_auth_enabled() and os.environ.get("PLATFORM_AUTH_ENABLED", "").lower() == "true"
+    """Return True when shared Entra browser auth delegation is enabled outside mock mode."""
+    return (
+        not is_mock_auth_enabled()
+        and os.environ.get("PLATFORM_AUTH_ENABLED", "").strip().lower() == "true"
+    )
 
 
 def get_tenant_id() -> str:
@@ -148,10 +90,7 @@ def get_redirect_uri() -> str:
 
 
 def get_state_signing_key() -> bytes:
-    """Return HMAC key for signing OIDC state cookies.
-
-    In non-dev or non-mock mode, requires an explicit non-default ``STATE_SIGNING_KEY``.
-    """
+    """Return HMAC key for signing OIDC state cookies outside platform-auth mode."""
     raw = (os.environ.get("STATE_SIGNING_KEY") or "").strip()
     if raw and (is_mock_auth_enabled() or raw != _DEV_DEFAULT_KEY):
         return raw.encode("utf-8")
@@ -165,14 +104,12 @@ def get_state_signing_key() -> bytes:
 def get_allowed_origins() -> list[str]:
     """Return explicit CORS origins. Never falls back to ``*`` outside development."""
     raw = (os.environ.get("ALLOWED_ORIGINS") or "").strip()
-    if not raw:
-        if get_environment() == "development":
-            return ["http://localhost:8010", "http://127.0.0.1:8010"]
-        return []
-    origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
-    if get_environment() != "development" and "*" in origins:
-        raise RuntimeError("Wildcard '*' in ALLOWED_ORIGINS is forbidden outside development.")
-    return origins
+    if raw:
+        origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+        if get_environment() != "development" and "*" in origins:
+            raise RuntimeError("Wildcard '*' in ALLOWED_ORIGINS is forbidden outside development.")
+        return origins if get_environment() == "development" else origins
+    return build_cors_origins()
 
 
 def get_downstream_status_timeout() -> float:
@@ -191,9 +128,24 @@ def get_downstream_action_timeout() -> float:
         return 10.0
 
 
-def get_state_db_path() -> str:
-    """Return SQLite database path for sessions, health snapshots, idempotency, and audit."""
-    return (os.environ.get("STATE_DB_PATH") or str(BASE_DIR / "data" / "admin_console.sqlite")).strip()
+def get_snapshot_db_path() -> str:
+    """Return read-only DuckDB snapshot path for durable audit/preferences reads."""
+    return (
+        os.environ.get("SNAPSHOT_DB_PATH")
+        or str(BASE_DIR / "data" / "admin_console_ro.duckdb")
+    ).strip()
+
+
+def get_redis_password() -> str | None:
+    """Return optional Redis AUTH password."""
+    val = (os.environ.get("REDIS_PASSWORD") or "").strip()
+    return val or None
+
+
+def get_redis_ssl_ca_certs() -> str | None:
+    """Return optional Redis TLS CA bundle path."""
+    val = (os.environ.get("REDIS_SSL_CA_CERTS") or "").strip()
+    return val or None
 
 
 def get_session_ttl_seconds() -> int:
@@ -251,7 +203,8 @@ class EnvironmentConfig:
         if not platform_auth_enabled():
             return self.allowed_roles
         return tuple(
-            role for role in self.allowed_roles
+            role
+            for role in self.allowed_roles
             if not self.role_groups.get(role, frozenset()).isdisjoint(groups)
         )
 
@@ -320,18 +273,23 @@ def load_environments_registry() -> dict[str, EnvironmentConfig]:
         diag_links: dict[str, str] = {}
         for k, v in diag_raw.items():
             if v:
-                diag_links[str(k)] = _validate_service_url(str(v), f"{norm_name}.diagnostics_links.{k}")
+                diag_links[str(k)] = _validate_service_url(
+                    str(v), f"{norm_name}.diagnostics_links.{k}"
+                )
         role_groups = item.get("role_groups") or {}
         delegated_scopes = item.get("delegated_scopes") or {}
         if not isinstance(role_groups, dict) or any(
-            role not in VALID_ROLES or not isinstance(groups, list)
+            role not in VALID_ROLES
+            or not isinstance(groups, list)
             or not all(isinstance(group, str) and group.strip() for group in groups)
             for role, groups in role_groups.items()
         ):
             raise ValueError(f"Invalid environment role groups for '{norm_name}'.")
         if not isinstance(delegated_scopes, dict) or any(
             service not in {"portal", "dictionary_api", "table_data_api"}
-            or not isinstance(scope, str) or not scope.strip() or any(ch.isspace() for ch in scope)
+            or not isinstance(scope, str)
+            or not scope.strip()
+            or any(ch.isspace() for ch in scope)
             for service, scope in delegated_scopes.items()
         ):
             raise ValueError(f"Invalid delegated scopes for '{norm_name}'.")
@@ -378,6 +336,39 @@ def validate_startup_config() -> None:
         raise RuntimeError(
             "Missing required production Entra OIDC settings: " + ", ".join(missing)
         )
-    # Validates STATE_SIGNING_KEY is present and non-default.
     if not platform_auth_enabled():
         get_state_signing_key()
+
+
+__all__ = [
+    "BASE_DIR",
+    "ConfigError",
+    "DEFAULT_BRAND_PROFILE",
+    "DEFAULT_DARK_TOKENS",
+    "DEFAULT_LIGHT_TOKENS",
+    "EnvironmentConfig",
+    "VALID_ROLES",
+    "get_admin_groups",
+    "get_allowed_origins",
+    "get_api_audience",
+    "get_client_id",
+    "get_client_secret",
+    "get_downstream_action_timeout",
+    "get_downstream_status_timeout",
+    "get_environment",
+    "get_environment_config",
+    "get_redirect_uri",
+    "get_redis_password",
+    "get_redis_ssl_ca_certs",
+    "get_redis_url",
+    "get_role_group_map",
+    "get_session_ttl_seconds",
+    "get_snapshot_db_path",
+    "get_state_signing_key",
+    "get_tenant_id",
+    "is_airgapped_mode",
+    "is_mock_auth_enabled",
+    "load_environments_registry",
+    "platform_auth_enabled",
+    "validate_startup_config",
+]

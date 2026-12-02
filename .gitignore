@@ -8,15 +8,11 @@ htmlcov/
 .venv/
 venv/
 
-# Frontend / Node
-frontend/node_modules/
-frontend/dist/
-
 # Local runtime & secrets
 .env
 .env.local
 environments.local.yaml
-data/*.sqlite*
+data/*.duckdb*
 data/*.db*
 *.log
 .DS_Store

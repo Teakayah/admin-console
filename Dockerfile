@@ -1,50 +1,53 @@
-# Override NODE_IMAGE / PYTHON_IMAGE with pinned @sha256:... digests in CI/CD
-ARG NODE_IMAGE=node:22-slim
+# Override PYTHON_IMAGE with a pinned @sha256:... digest in CI/CD
 ARG PYTHON_IMAGE=python:3.11-slim
 
-# Stage 1: Generate EN/FR locale bundle and build offline React/TS SPA
-FROM ${NODE_IMAGE} AS frontend-builder
-WORKDIR /app
-COPY locale ./locale
-COPY frontend ./frontend
-COPY scripts ./scripts
-RUN node scripts/build_frontend.mjs && node --check frontend/dist/assets/app.js
+FROM ${PYTHON_IMAGE} AS builder
+WORKDIR /build
+COPY requirements.txt .
+RUN python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
+    /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
-# Stage 2: Non-root Python runtime
 FROM ${PYTHON_IMAGE} AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:$PATH" \
     ENVIRONMENT=production \
     ENABLE_MOCK_AUTH=false \
+    AIRGAPPED_MODE=true \
     PORT=8010 \
-    STATE_DB_PATH=/data/admin_console.sqlite
+    STREAMLIT_SERVER_PORT=8501 \
+    STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
+    STREAMLIT_SERVER_HEADLESS=true \
+    SNAPSHOT_DB_PATH=/var/data/snapshots/admin_console_ro.duckdb
 
 WORKDIR /app
 
 RUN groupadd -g 10001 appgroup && \
     useradd -u 10001 -g 10001 -m -s /bin/false appuser
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
+COPY --from=builder /opt/venv /opt/venv
+COPY app.py ./app.py
 COPY src ./src
 COPY locale ./locale
 COPY environments.example.yaml ./environments.example.yaml
-COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
-RUN mkdir -p /data /tmp && chown -R 10001:10001 /app /data /tmp
+RUN mkdir -p /var/data/snapshots /tmp && chown -R 10001:10001 /app /var/data /tmp
 
 USER 10001:10001
-EXPOSE 8010
+EXPOSE 8010 8501
 
+# Default command launches the FastAPI BFF; Streamlit UI overrides via Helm/Compose command.
 CMD ["sh", "-c", "exec uvicorn src.main:app --host 0.0.0.0 --port \"${PORT:-8010}\" --workers 1"]
 
 # Build with --target platform-auth --build-context platform_common=../data-platform-common.
 FROM runtime AS platform-auth
 USER root
 COPY --from=platform_common /packages/platform-core /tmp/platform-core
-RUN pip install --no-cache-dir /tmp/platform-core && rm -rf /tmp/platform-core
+COPY --from=platform_common /packages/platform-ui /tmp/platform-ui
+RUN /opt/venv/bin/pip install --no-cache-dir /tmp/platform-core /tmp/platform-ui && \
+    rm -rf /tmp/platform-core /tmp/platform-ui
 USER 10001:10001
 
 FROM runtime AS default

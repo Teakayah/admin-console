@@ -13,7 +13,7 @@ from src.auth import reset_jwks_cache
 from src.config import BASE_DIR, DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
 from src.http_client import clear_http_overrides, register_service_transport
 from src.main import app
-from src.store import reset_store
+from src.store import InMemoryRedisClient, reset_store
 
 
 @dataclass
@@ -602,13 +602,13 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
 
 @pytest.fixture()
 def console_env(tmp_path, monkeypatch):
-    """Set isolated temp SQLite DB, dev mock auth, and ASGI-backed downstream services."""
-    db_file = tmp_path / "admin_console_test.sqlite"
+    """Set isolated in-memory Redis + RO DuckDB snapshot path, dev mock auth, and ASGI downstream services."""
+    snapshot_file = tmp_path / "admin_console_ro.duckdb"
     monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
-    monkeypatch.setenv("STATE_DB_PATH", str(db_file))
+    monkeypatch.setenv("SNAPSHOT_DB_PATH", str(snapshot_file))
     monkeypatch.setenv("ENVIRONMENTS_CONFIG", str(BASE_DIR / "environments.example.yaml"))
-    reset_store()
+    reset_store(redis_client=InMemoryRedisClient(), snapshot_path=snapshot_file)
     reset_jwks_cache()
     clear_http_overrides()
 

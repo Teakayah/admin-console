@@ -97,7 +97,16 @@
     "idempotency_placeholder": "Clé auto-générée ou personnalisée",
     "dispatch_success": "Action terminée ({status}). ID de corrélation : {cid}",
     "dispatch_replay": "Résultat idempotent en cache renvoyé. ID de corrélation : {cid}",
-    "dispatch_error": "Échec de l'action : {detail}"
+    "dispatch_error": "Échec de l'action : {detail}",
+    "dlq_card_title": "File d'écriture différée — Rejets (DLQ)",
+    "dlq_card_desc": "Inspecter les synchronisations en échec dans stream:pending_sync:dlq et les remettre en file en toute sécurité.",
+    "dlq_refresh": "Actualiser la DLQ",
+    "dlq_empty": "La file des rejets (DLQ) est vide.",
+    "dlq_retry_btn": "Relancer l'entrée DLQ",
+    "dlq_col_id": "ID DLQ",
+    "dlq_col_table": "Table",
+    "dlq_col_pk": "Clé d'enregistrement",
+    "dlq_col_error": "Erreur"
   },
   "branding": {
     "title": "Studio de marque de l'entreprise",
@@ -125,6 +134,7 @@
     "published_by": "Publié par {actor}",
     "preview_passed": "Vérifications de contraste WCAG 2.1 AA réussies.",
     "preview_failed": "Avertissement de contraste : vérifiez les paires de couleurs.",
+    "wcag_status_label": "Ratio de contraste WCAG AA",
     "action_error": "Échec de l'opération de marque : {detail}"
   },
   "governance": {

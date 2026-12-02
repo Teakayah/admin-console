@@ -23,7 +23,7 @@ from src.auth import reset_jwks_cache
 from src.config import DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
 from src.http_client import clear_http_overrides, register_service_transport
 from src.main import app as console_app
-from src.store import reset_store
+from src.store import InMemoryRedisClient, reset_store
 
 REPOS_ROOT = Path(__file__).resolve().parents[2]
 PORTAL_REPO = REPOS_ROOT / "dataportal"
@@ -99,12 +99,12 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     dict_user_db = tmp_path / "dict_user.duckdb"
     table_db = tmp_path / "table_data.sqlite"
     export_dir = tmp_path / "exports"
-    console_db = tmp_path / "admin_console.sqlite"
+    console_snap = tmp_path / "admin_console_ro.duckdb"
 
     monkeypatch.setenv("USER_DATA_PATH", str(portal_db))
     monkeypatch.setenv("DUCKDB_PATH", str(dict_catalog_db))
     monkeypatch.setenv("DUCKDB_USER_DATA_PATH", str(dict_user_db))
-    monkeypatch.setenv("STATE_DB_PATH", str(console_db))
+    monkeypatch.setenv("SNAPSHOT_DB_PATH", str(console_snap))
 
     # Write an environments config pointing both development & staging to our ASGI URLs
     # so we can test both Console pre-dispatch 409 AND downstream real-app 409 mismatch.
@@ -194,7 +194,7 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     table_app = table_mods["src.main"].create_app(settings=table_settings)
 
     # 4. Wire Admin Console to the 3 real ASGI apps
-    reset_store()
+    reset_store(redis_client=InMemoryRedisClient(), snapshot_path=console_snap)
     reset_jwks_cache()
     clear_http_overrides()
 

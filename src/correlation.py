@@ -1,4 +1,4 @@
-"""X-Correlation-ID resolution and ASGI propagation middleware."""
+"""X-Correlation-ID resolution and ASGI propagation via platform_core."""
 from __future__ import annotations
 
 import re
@@ -6,8 +6,12 @@ import uuid
 from typing import Optional
 
 from fastapi import Request
+from platform_core.http_client import CORRELATION_HEADER, correlation_id_var
+from platform_core.middleware import CorrelationIDMiddleware
 
-_VALID_CORR_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_VALID_CORR_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+CorrelationIdMiddleware = CorrelationIDMiddleware
 
 
 def resolve_correlation_id(candidate: Optional[str]) -> str:
@@ -20,44 +24,9 @@ def resolve_correlation_id(candidate: Optional[str]) -> str:
 
 def get_request_correlation_id(request: Request) -> str:
     """Return the request's resolved ``X-Correlation-ID``."""
-    cid = getattr(request.state, "correlation_id", None)
+    cid = getattr(request.state, "correlation_id", None) or correlation_id_var.get()
     if cid:
         return str(cid)
-    cid = resolve_correlation_id(request.headers.get("X-Correlation-ID"))
+    cid = resolve_correlation_id(request.headers.get(CORRELATION_HEADER))
     request.state.correlation_id = cid
     return cid
-
-
-class CorrelationIdMiddleware:
-    """ASGI middleware extracting/generating ``X-Correlation-ID`` and echoing it on responses."""
-
-    def __init__(self, app) -> None:
-        self._app = app
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http":
-            await self._app(scope, receive, send)
-            return
-
-        raw_headers = list(scope.get("headers", []))
-        incoming = None
-        for k, v in raw_headers:
-            if k.lower() == b"x-correlation-id":
-                incoming = v.decode("latin-1", errors="ignore")
-                break
-        cid = resolve_correlation_id(incoming)
-        scope.setdefault("state", {})
-        scope["state"]["correlation_id"] = cid
-
-        async def _patched_send(message) -> None:
-            if message["type"] == "http.response.start":
-                headers = [
-                    (k, v)
-                    for k, v in message.get("headers", [])
-                    if k.lower() != b"x-correlation-id"
-                ]
-                headers.append((b"x-correlation-id", cid.encode("ascii")))
-                message = {**message, "headers": headers}
-            await send(message)
-
-        await self._app(scope, receive, _patched_send)

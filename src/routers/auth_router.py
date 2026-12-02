@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
+from platform_core.auth import sanitize_return_to as _sanitize_return_to
 from starlette.concurrency import run_in_threadpool
 
 from src.auth import (
@@ -57,16 +58,6 @@ def _pkce_pair() -> tuple[str, str]:
     verifier = _b64url(secrets.token_bytes(32))
     challenge = _b64url(hashlib.sha256(verifier.encode("ascii")).digest())
     return verifier, challenge
-
-
-def _sanitize_return_to(raw: Optional[str]) -> str:
-    """Allow relative paths only (prevent open redirects)."""
-    if not raw:
-        return "/"
-    val = raw.strip()
-    if val.startswith("/") and not val.startswith("//") and "\\" not in val:
-        return val
-    return "/"
 
 
 def _sign_oidc_state(payload: dict) -> str:

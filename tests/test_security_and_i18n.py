@@ -1,8 +1,9 @@
-"""Security headers, secret/row redaction, EN/FR locale parity, and frontend build checks."""
+"""Security headers, secret/row redaction, and EN/FR locale parity checks."""
 from __future__ import annotations
 
 import json
-import subprocess
+
+from platform_ui.i18n import LocaleCatalog, assert_locale_parity
 
 from src.config import BASE_DIR
 from src.store import sanitize_details
@@ -51,29 +52,16 @@ def test_audit_detail_sanitization_redacts_secrets_and_row_values():
     assert clean["nested"]["authorization"] == "[REDACTED]"
 
 
-def test_en_fr_locale_parity_and_generated_messages_sync():
-    en = _flatten(json.loads((BASE_DIR / "locale" / "en.json").read_text(encoding="utf-8")))
-    fr = _flatten(json.loads((BASE_DIR / "locale" / "fr.json").read_text(encoding="utf-8")))
-    assert set(en) == set(fr)
+def test_en_fr_locale_parity_via_platform_ui():
+    en_path = BASE_DIR / "locale" / "en.json"
+    fr_path = BASE_DIR / "locale" / "fr.json"
+    assert_locale_parity(en_path, fr_path)
+
+    en = _flatten(json.loads(en_path.read_text(encoding="utf-8")))
+    fr = _flatten(json.loads(fr_path.read_text(encoding="utf-8")))
     assert not [k for k, v in en.items() if not v.strip()]
     assert not [k for k, v in fr.items() if not v.strip()]
 
-    # Verify build script runs cleanly and generated_messages.ts contains every key
-    res = subprocess.run(
-        ["node", "scripts/build_frontend.mjs"],
-        cwd=BASE_DIR,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "Built frontend/dist/assets/app.js successfully" in res.stdout
-
-    subprocess.run(
-        ["node", "--check", "frontend/dist/assets/app.js"],
-        cwd=BASE_DIR,
-        check=True,
-    )
-
-    gen_ts = (BASE_DIR / "frontend" / "src" / "generated_messages.ts").read_text(encoding="utf-8")
-    for k in en:
-        assert f'"{k}"' in gen_ts
+    catalog = LocaleCatalog(BASE_DIR / "locale")
+    assert catalog.t("nav.overview", locale="en") == "Overview"
+    assert catalog.t("nav.overview", locale="fr") == "Vue d'ensemble"

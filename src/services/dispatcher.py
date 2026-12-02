@@ -1,12 +1,11 @@
-"""Auditable admin action dispatcher with role/environment guards and idempotency caching."""
+"""Auditable admin action dispatcher with role/environment guards and Redis idempotency."""
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any, Optional
 
 import httpx
 from fastapi import HTTPException, status
+from platform_core.admin import validate_target_environment
 
 from src.auth import AuthenticatedUser
 from src.config import (
@@ -33,14 +32,8 @@ def resolve_and_validate_target_env(
     norm_param = (env_param or "").strip().lower() or None
     norm_header = (header_target_env or "").strip().lower() or None
 
-    if norm_param and norm_header and norm_param != norm_header:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                f"Target environment mismatch: query/body '{norm_param}' != "
-                f"X-Target-Environment '{norm_header}'."
-            ),
-        )
+    if norm_param and norm_header:
+        validate_target_environment(norm_header, expected_env=norm_param, required=True)
 
     target_env = norm_param or norm_header or "development"
     env_cfg = get_environment_config(target_env)
@@ -62,15 +55,6 @@ def resolve_and_validate_target_env(
             detail=f"Role is not authorized to perform '{required_role}' actions in '{target_env}'.",
         )
     return env_cfg
-
-
-def _hash_request(method: str, path: str, payload: Any) -> str:
-    canonical = json.dumps(
-        {"method": method, "path": path, "payload": payload},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _safe_error_detail(resp: httpx.Response) -> Any:
@@ -98,7 +82,7 @@ async def dispatch_mutating_action(
     idempotency_key: Optional[str] = None,
     payload: Optional[dict[str, Any]] = None,
 ) -> ActionDispatchResult:
-    """Validate role + env scope, enforce idempotency, dispatch downstream, and record audit."""
+    """Validate role + env scope, enforce Redis idempotency, dispatch downstream, and record audit."""
     env_cfg = resolve_and_validate_target_env(
         env_param=env_param,
         header_target_env=header_target_env,
@@ -106,22 +90,22 @@ async def dispatch_mutating_action(
         required_role=required_role,
     )
     store = get_store()
-    req_hash = _hash_request(method, downstream_path, payload or {})
+    idemp_payload = {
+        "method": method.upper(),
+        "path": downstream_path,
+        "payload": payload or {},
+    }
+    scoped_action = f"{action_name}:{env_cfg.name}"
 
     if idempotency_key:
-        cached = store.get_idempotency_record(
+        cached = store.idempotency.check(
+            actor=user.oid,
+            action=scoped_action,
             idempotency_key=idempotency_key,
-            actor_oid=user.oid,
-            action=action_name,
-            target_env=env_cfg.name,
+            payload=idemp_payload,
         )
         if cached is not None:
-            if cached["request_hash"] != req_hash:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Idempotency-Key reused with different request parameters.",
-                )
-            cached_resp = dict(cached["response"])
+            cached_resp = dict(cached["body"])
             cached_resp["idempotent_replay"] = True
             cached_resp["correlation_id"] = correlation_id
             return ActionDispatchResult(**cached_resp)
@@ -220,14 +204,13 @@ async def dispatch_mutating_action(
     )
 
     if idempotency_key:
-        store.save_idempotency_record(
+        store.idempotency.record(
+            actor=user.oid,
+            action=scoped_action,
             idempotency_key=idempotency_key,
-            actor_oid=user.oid,
-            action=action_name,
-            target_env=env_cfg.name,
-            request_hash=req_hash,
+            payload=idemp_payload,
             status_code=resp.status_code,
-            response=result.model_dump(),
+            body=result.model_dump(),
         )
 
     return result

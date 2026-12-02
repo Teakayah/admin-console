@@ -1,0 +1,1 @@
+{{- include "platform-app.hpa" (merge (dict "component" "ui") .) -}}

@@ -1,0 +1,227 @@
+"""Streamlit entrypoint for the Internal Admin Console built on ``platform-ui``."""
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import streamlit as st
+from platform_ui.chrome import (
+    render_footer,
+    render_header,
+    render_signin_view,
+)
+from platform_ui.theme import DEFAULT_BRAND_PROFILE, inject_theme_css, normalize_brand_profile
+
+from src.ui.audit import render_audit_panel
+from src.ui.branding import render_branding_panel
+from src.ui.client import (
+    ConsoleBackendClient,
+    build_brand_client,
+    build_theme_preferences,
+    translate,
+)
+from src.ui.governance import render_governance_panel
+from src.ui.operations import render_operations_panel
+from src.ui.overview import render_overview_panel
+
+
+def _get_backend_client() -> ConsoleBackendClient:
+    client = st.session_state.get("_ac_backend_client")
+    if client is None:
+        client = ConsoleBackendClient()
+        st.session_state["_ac_backend_client"] = client
+    return client
+
+
+def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[str, Any]:
+    api_brand = client.get_active_brand(env_name)
+    if api_brand and "light_tokens" in api_brand:
+        return normalize_brand_profile(api_brand)
+    brand_client = st.session_state.get(f"_ac_brand_client_{env_name}")
+    if brand_client is None:
+        brand_client = build_brand_client(env_name)
+        st.session_state[f"_ac_brand_client_{env_name}"] = brand_client
+    return normalize_brand_profile(brand_client.get_active_profile() or DEFAULT_BRAND_PROFILE)
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Internal Admin Console",
+        page_icon="🛡️",
+        layout="wide",
+    )
+
+    if "ac_locale" not in st.session_state:
+        st.session_state["ac_locale"] = "en"
+    if "ac_tab" not in st.session_state:
+        st.session_state["ac_tab"] = "overview"
+    if "ac_env" not in st.session_state:
+        st.session_state["ac_env"] = "development"
+
+    locale: str = st.session_state["ac_locale"]
+    env_name: str = st.session_state["ac_env"]
+    client = _get_backend_client()
+
+    session_status = client.get_session_status()
+    user: dict[str, Any] | None = session_status.get("user")
+    theme_prefs = (
+        build_theme_preferences(str(user["oid"]))
+        if user and user.get("oid")
+        else None
+    )
+
+    brand_profile = _resolve_brand_profile(client, env_name)
+    inject_theme_css(brand_profile, theme_preferences=theme_prefs)
+
+    if not user:
+        header_state = render_header(
+            app_title=translate("app.title", locale=locale),
+            brand_profile=brand_profile,
+            locale=locale,
+            theme_preferences=theme_prefs,
+            inject_observer=False,
+        )
+        if header_state["locale"] != locale:
+            st.session_state["ac_locale"] = header_state["locale"]
+            st.rerun()
+
+        st.caption(translate("app.eyebrow", locale=locale))
+        st.markdown(f"### {translate('auth.headline', locale=locale)}")
+        st.write(translate("auth.subcopy", locale=locale))
+
+        auth_base = os.environ.get("ADMIN_CONSOLE_API_URL", "").rstrip("/")
+        auth_url = f"{auth_base}/api/v1/auth/login" if session_status.get("entra_configured") else None
+        if not session_status.get("entra_configured"):
+            st.info(translate("auth.entra_unconfigured", locale=locale))
+
+        personas = client.list_mock_personas() if session_status.get("mock_auth_enabled") else []
+        persona_items = [
+            {
+                "id": p["id"],
+                "token": p["token"],
+                "name": f"{p.get('label_fr' if locale == 'fr' else 'label_en', p['name'])} — {p['name']}",
+            }
+            for p in personas
+        ]
+        selected_auth = render_signin_view(
+            locale=locale,
+            auth_url=auth_url,
+            dev_personas=persona_items,
+        )
+        if selected_auth and selected_auth != "entra":
+            try:
+                client.mock_login(selected_auth)
+                st.session_state["ac_tab"] = "overview"
+                st.rerun()
+            except Exception as exc:
+                st.error(f"{translate('auth.sign_in_error', locale=locale)} ({exc})")
+
+        render_footer(locale=locale, extra_text=translate("app.title", locale=locale))
+        return
+
+    primary_role = str(user.get("primary_role") or "operations_viewer")
+    role_label = translate(f"roles.{primary_role}", locale=locale)
+
+    nav_tabs = [
+        ("overview", translate("nav.overview", locale=locale)),
+        ("operations", translate("nav.operations", locale=locale)),
+        ("branding", translate("nav.branding", locale=locale)),
+        ("governance", translate("nav.governance", locale=locale)),
+        ("audit", translate("nav.audit", locale=locale)),
+    ]
+
+    header_state = render_header(
+        app_title=translate("app.title", locale=locale),
+        brand_profile=brand_profile,
+        nav_tabs=nav_tabs,
+        active_tab=st.session_state["ac_tab"],
+        locale=locale,
+        theme_preferences=theme_prefs,
+        user_email=str(user.get("email") or ""),
+        user_role=role_label,
+        inject_observer=False,
+    )
+
+    if header_state["signed_out"]:
+        client.logout()
+        st.session_state.pop("ops_pending_confirm", None)
+        st.session_state.pop("brand_pending_confirm", None)
+        st.session_state.pop("gov_pending_confirm", None)
+        st.rerun()
+
+    if header_state["locale"] != locale:
+        st.session_state["ac_locale"] = header_state["locale"]
+        st.rerun()
+
+    if header_state["tab"] != st.session_state["ac_tab"]:
+        st.session_state["ac_tab"] = header_state["tab"]
+        st.rerun()
+
+    # Environment selector bar + role badge
+    environments = client.list_environments()
+    env_by_name = {e["name"]: e for e in environments}
+    env_names = list(env_by_name.keys()) or ["development"]
+    if env_name not in env_by_name:
+        env_name = env_names[0]
+        st.session_state["ac_env"] = env_name
+
+    env_col, role_col = st.columns([2, 2])
+    with env_col:
+        chosen_env = st.selectbox(
+            translate("app.environment_label", locale=locale),
+            options=env_names,
+            index=env_names.index(env_name),
+            format_func=lambda n: str(
+                env_by_name[n].get("label_fr" if locale == "fr" else "label_en", n)
+            ),
+            key="ac_env_selector",
+        )
+        if chosen_env != env_name:
+            st.session_state["ac_env"] = chosen_env
+            st.rerun()
+    with role_col:
+        st.markdown(
+            f"**{translate('app.role_badge_prefix', locale=locale)}:** `{role_label}`"
+        )
+
+    if env_name == "production":
+        st.warning(translate("app.production_warning", locale=locale))
+
+    active_env_meta = env_by_name.get(env_name, {})
+    active_tab = st.session_state["ac_tab"]
+
+    if active_tab == "overview":
+        render_overview_panel(client, env_name=env_name, locale=locale)
+    elif active_tab == "operations":
+        render_operations_panel(
+            client,
+            env_name=env_name,
+            can_operate=bool(active_env_meta.get("can_operate")),
+            primary_role=primary_role,
+            locale=locale,
+        )
+    elif active_tab == "branding":
+        render_branding_panel(
+            client,
+            env_name=env_name,
+            active_brand=brand_profile,
+            can_admin_brand=bool(active_env_meta.get("can_admin_brand")),
+            primary_role=primary_role,
+            locale=locale,
+        )
+    elif active_tab == "governance":
+        render_governance_panel(
+            client,
+            env_name=env_name,
+            can_approve_access=bool(active_env_meta.get("can_approve_access")),
+            primary_role=primary_role,
+            locale=locale,
+        )
+    elif active_tab == "audit":
+        render_audit_panel(client, env_name=env_name, locale=locale)
+
+    render_footer(locale=locale, extra_text=f"{translate('app.title', locale=locale)} ({env_name})")
+
+
+if __name__ == "__main__":
+    main()

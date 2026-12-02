@@ -17,10 +17,13 @@ async def liveness():
 
 @router.get("/ready")
 async def readiness():
-    """Verify environment registry and local StateStore are operational."""
+    """Verify environment registry, Redis connectivity, and StateStore are operational."""
     try:
         envs = load_environments_registry()
-        get_store().list_audit_events(limit=1)
+        store = get_store()
+        if not store.redis.ping():
+            raise RuntimeError("Redis ping returned False")
+        store.list_audit_events(limit=1)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

@@ -2,7 +2,7 @@
 
 ## System Context
 
-The Internal Admin Console acts as a private Backend-for-Frontend (BFF) and operator UI sitting strictly behind an internal Kubernetes Ingress and private-CIDR `NetworkPolicy`. It never connects directly to Databricks Unity Catalog or Power BI; instead, it orchestrates scoped administrative endpoints on the three domain services:
+The Internal Admin Console pairs a **Streamlit UI** (`app.py`, `src/ui/*`) built on `platform-ui` with a thin **FastAPI BFF** (`src/main.py`, `src/routers/*`) sitting strictly behind an internal Kubernetes Ingress (with Streamlit cookie affinity) and private-CIDR `NetworkPolicy`. It never connects directly to Databricks Unity Catalog or Power BI; instead, it orchestrates scoped administrative endpoints on the three domain services:
 
 1. **Data Portal** (`portal_url`)
    - `GET /api/v1/admin/status`, `GET /api/v1/admin/audit`
@@ -18,17 +18,19 @@ The Internal Admin Console acts as a private Backend-for-Frontend (BFF) and oper
    - `GET/POST/PUT /api/v1/admin/datasets`, `GET/POST/PUT/DELETE /api/v1/admin/workloads`, `GET/PUT /api/v1/admin/quotas`
    - `GET /api/v1/developer/onboarding`
 
-## Backend Modules
+## Backend & Storage Modules (`platform-core`)
 
-- `src/config.py`: Fail-closed startup validation, Entra OIDC settings, and YAML environment registry (`ENVIRONMENTS_CONFIG`).
-- `src/store.py`: Thread-safe SQLite `StateStore` (`sessions`, `service_health_snapshots`, `console_audit_log`, `idempotency_records`) with sensitive-key redaction.
-- `src/auth.py` & `src/routers/auth_router.py`: Separate Entra ID OIDC PKCE BFF client, JWKS rotation with `asyncio.Lock`, isolated server-side sessions (`ac_session` HttpOnly cookie), `X-CSRF-Token` validation, and 4-role + `admin` RBAC.
-- `src/correlation.py`: `CorrelationIdMiddleware` accepting/generating `X-Correlation-ID` on every request and echoing it in every response.
+- `src/config.py`: Fail-closed startup validation via `platform_core.config`, Entra OIDC settings, and YAML environment registry (`ENVIRONMENTS_CONFIG`).
+- `src/store.py`: Zero-SQLite `StateStore` backed by `platform_core.redis_client`, `platform_core.outbox.WriteBehindStore`, `platform_core.db.ReadOnlyDuckDBManager`, `platform_core.admin.AdminAuditStore`, `platform_core.admin.IdempotencyGuard`, and `platform_core.sync_worker.PlatformSyncWorker`:
+  - **Durable `console_audit_log` & `ui_theme_preferences`**: Written atomically to Redis overlay + `stream:pending_sync` for asynchronous SQL Warehouse persistence and merged with read-only DuckDB snapshots using generation fencing (`SnapshotOutOfDate`).
+  - **Ephemeral State**: Sessions (`ac:session:*` + `RedisMSALSessionManager`), `service_health_snapshots` (`ac:health:*`), and `idempotency_records` (`ac:idemp:*`) live in Redis with bounded TTLs.
+- `src/auth.py` & `src/platform_auth.py` & `src/routers/auth_router.py`: `EntraJWTValidator` (`PyJWT[crypto]` RS256 JWKS with lock-guarded `kid` rotation), `BrowserAuth` / `RedisMSALSessionManager`, isolated server-side sessions (`ac_session`), `X-CSRF-Token` validation, and 4-role + `admin` RBAC.
+- `src/correlation.py` & `src/main.py`: `platform_core.middleware.CorrelationIDMiddleware` and `SecurityHeadersMiddleware` enforcing strict headers and `X-Correlation-ID` propagation.
 - `src/services/aggregator.py`: Concurrent `asyncio.gather(..., return_exceptions=True)` overview polling with per-service timeout isolation and unified cross-service audit aggregation.
-- `src/services/dispatcher.py`: Pre-dispatch role + environment scope validation, `X-Target-Environment` mismatch detection (`409`), `Idempotency-Key` deduplication, and downstream proxy dispatch.
-- `src/http_client.py`: Pluggable `httpx.AsyncClient` / `ASGITransport` factory enabling deterministic multi-app integration tests.
+- `src/services/dispatcher.py`: Pre-dispatch role + environment scope validation, `X-Target-Environment` mismatch detection (`409`), `Idempotency-Key` deduplication, OBO/delegated token exchange, and downstream proxy dispatch.
+- `src/http_client.py`: Pluggable `platform_core.http_client` factory supporting `ASGITransport` injection.
 
-## Frontend Architecture
+## Frontend Architecture (`platform-ui` + Streamlit)
 
-- `scripts/build_frontend.mjs`: Compiles `locale/en.json` and `locale/fr.json` into `frontend/src/generated_messages.ts` (asserting 100% key parity), transpiles TSX, strips TypeScript types via Node's native `stripTypeScriptTypes`, and bundles an offline React 18-compatible runtime into `frontend/dist/assets/app.js`.
-- `frontend/src/theme.ts`: Dynamically maps active Portal light/dark brand tokens onto CSS custom properties for `System`, `Light`, and `Dark` theme modes.
+- `app.py` & `src/ui/{client,overview,operations,branding,governance,audit}.py`: Bilingual EN/FR Streamlit UI using `platform_ui` (`LocaleCatalog`, `BrandProfileClient`, `inject_theme_css`, `render_header`, `render_footer`, `render_signin_view`, `render_confirmation_modal`, `render_status_card`) and `ThemePreferenceStore`.
+- `locale/en.json` & `locale/fr.json`: Canonical bilingual message catalogs verified for 100% key and placeholder parity via `platform_ui.i18n.assert_locale_parity`.

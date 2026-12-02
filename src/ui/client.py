@@ -1,0 +1,161 @@
+"""Backend client, bilingual LocaleCatalog, BrandProfileClient, and session helpers for Streamlit UI."""
+from __future__ import annotations
+
+import os
+import uuid
+from functools import lru_cache
+from typing import Any, Optional
+
+import httpx
+from fastapi.testclient import TestClient
+from platform_core.preferences import ThemePreferenceStore
+from platform_ui.i18n import LocaleCatalog
+from platform_ui.theme import BrandProfileClient
+
+from src.config import BASE_DIR, get_environment_config
+from src.main import app as fastapi_app
+from src.store import get_store
+
+
+@lru_cache(maxsize=1)
+def get_locale_catalog() -> LocaleCatalog:
+    """Return cached ``platform_ui.LocaleCatalog`` loaded from ``locale/{en,fr}.json``."""
+    return LocaleCatalog(BASE_DIR / "locale")
+
+
+def translate(key: str, *, locale: str = "en", **kwargs: Any) -> str:
+    """Translate ``key`` from the Admin Console bilingual catalog."""
+    return get_locale_catalog().t(key, locale=locale, **kwargs)
+
+
+def build_brand_client(env_name: str) -> BrandProfileClient:
+    """Build a ``platform_ui.BrandProfileClient`` for ``env_name`` honoring test ASGI transports."""
+    cfg = get_environment_config(env_name)
+    portal_url = cfg.portal_url if cfg else ""
+    return BrandProfileClient(portal_base_url=portal_url, ttl_seconds=30.0, timeout_seconds=3.0)
+
+
+def build_theme_preferences(principal_id: str) -> Optional[ThemePreferenceStore]:
+    """Return a durable ``ThemePreferenceStore`` keyed by authenticated principal OID."""
+    if not principal_id or not principal_id.strip():
+        return None
+    store = get_store()
+    return ThemePreferenceStore(
+        outbox=store.outbox,
+        snapshot=store.db_manager,
+        principal_id=principal_id,
+    )
+
+
+class ConsoleBackendClient:
+    """HTTP client talking either to ``ADMIN_CONSOLE_API_URL`` or in-process FastAPI ``TestClient``."""
+
+    def __init__(self, api_base_url: Optional[str] = None) -> None:
+        resolved = (
+            api_base_url
+            if api_base_url is not None
+            else os.environ.get("ADMIN_CONSOLE_API_URL", "")
+        ).strip()
+        self.api_base_url = resolved.rstrip("/")
+        if self.api_base_url:
+            self._client: httpx.Client = httpx.Client(
+                base_url=self.api_base_url,
+                timeout=15.0,
+            )
+            self._owns_test_client = False
+        else:
+            self._client = TestClient(fastapi_app)
+            self._owns_test_client = True
+        self.csrf_token: Optional[str] = None
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _headers(
+        self,
+        *,
+        method: str = "GET",
+        target_env: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "X-Correlation-ID": correlation_id or str(uuid.uuid4()),
+        }
+        if method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+            csrf = self.csrf_token or self._client.cookies.get("ac_csrf_token")
+            if csrf:
+                headers["X-CSRF-Token"] = csrf
+        if target_env:
+            headers["X-Target-Environment"] = target_env
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        return headers
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        target_env: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> httpx.Response:
+        headers = self._headers(
+            method=method,
+            target_env=target_env,
+            idempotency_key=idempotency_key,
+            correlation_id=correlation_id,
+        )
+        return self._client.request(
+            method=method.upper(),
+            url=path,
+            params=params,
+            json=json_body,
+            headers=headers,
+        )
+
+    def get_session_status(self) -> dict[str, Any]:
+        resp = self.request("GET", "/api/v1/auth/session-status")
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("user") and data["user"].get("csrf_token"):
+            self.csrf_token = data["user"]["csrf_token"]
+        return data
+
+    def list_mock_personas(self) -> list[dict[str, Any]]:
+        resp = self.request("GET", "/api/v1/auth/mock-personas")
+        if resp.status_code != 200:
+            return []
+        return resp.json()
+
+    def mock_login(self, persona: str) -> dict[str, Any]:
+        resp = self.request("POST", "/api/v1/auth/mock-login", json_body={"persona": persona})
+        resp.raise_for_status()
+        profile = resp.json()
+        self.csrf_token = profile.get("csrf_token") or self._client.cookies.get("ac_csrf_token")
+        return profile
+
+    def logout(self) -> None:
+        resp = self.request("POST", "/api/v1/auth/logout")
+        self.csrf_token = None
+        if resp.status_code >= 400:
+            resp.raise_for_status()
+
+    def list_environments(self) -> list[dict[str, Any]]:
+        resp = self.request("GET", "/api/v1/console/environments")
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_overview(self, env: str) -> dict[str, Any]:
+        resp = self.request("GET", "/api/v1/console/overview", params={"env": env})
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_active_brand(self, env: str) -> dict[str, Any]:
+        resp = self.request("GET", "/api/v1/console/brand/active", params={"env": env})
+        if resp.status_code != 200:
+            return {}
+        return resp.json()

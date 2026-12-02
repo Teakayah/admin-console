@@ -1,0 +1,3 @@
+{{- if .Values.syncWorker.enabled -}}
+{{- include "platform-app.deployment" (merge (dict "component" "sync-worker" "image" .Values.syncWorker.image) .) -}}
+{{- end -}}

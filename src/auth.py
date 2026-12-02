@@ -1,28 +1,32 @@
-"""Entra ID OIDC/JWT verification, dev mock personas, session isolation, CSRF, and 4-role RBAC."""
+"""Entra ID OIDC/PyJWT verification, dev mock personas, session isolation, CSRF, and 4-role RBAC."""
 from __future__ import annotations
 
-import asyncio
 import hmac
 import logging
 import os
 import secrets
-import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from fastapi import Depends, Header, HTTPException, Request, status
-from jose import JWTError, jwt
+from platform_core.auth import (
+    AuthError,
+    AuthorizationError,
+    EntraJWTValidator,
+    IdentityProviderUnavailable,
+)
 from starlette.concurrency import run_in_threadpool
 
 from src.config import (
     VALID_ROLES,
     get_api_audience,
     get_client_id,
+    get_client_secret,
     get_role_group_map,
     get_tenant_id,
     is_mock_auth_enabled,
 )
-from src.http_client import get_async_client
+from src.http_client import get_async_client, get_custom_client_factory
 from src.models import ConsoleRole, MockPersona, UserProfile
 from src.platform_auth import browser_auth, portal_demo_session
 from src.store import get_store
@@ -32,12 +36,7 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "ac_session"
 CSRF_COOKIE_NAME = "ac_csrf_token"
 
-_JWKS_TTL = 3600.0
-_JWKS_REFRESH_MIN_INTERVAL = 30.0
-_jwks_cache: dict = {}
-_jwks_fetched_at: float = 0.0
-_jwks_last_forced_refresh: float = 0.0
-_jwks_lock = asyncio.Lock()
+_validators: dict[tuple[str, tuple[str, ...]], EntraJWTValidator] = {}
 
 # Ordered from most privileged/specific to base viewer for primary_role display.
 _ROLE_PRECEDENCE: tuple[ConsoleRole, ...] = (
@@ -160,7 +159,9 @@ class AuthenticatedUser:
             return any(r in VALID_ROLES for r in self.roles)
         return required_role in self.roles
 
-    def effective_roles_for_environment(self, allowed_roles: tuple[str, ...] | list[str]) -> list[ConsoleRole]:
+    def effective_roles_for_environment(
+        self, allowed_roles: tuple[str, ...] | list[str]
+    ) -> list[ConsoleRole]:
         """Intersect caller's roles with the target environment's ``allowed_roles``."""
         allowed = set(allowed_roles)
         return [r for r in self.roles if r in allowed]
@@ -215,33 +216,22 @@ def list_mock_personas() -> list[MockPersona]:
 
 
 def reset_jwks_cache() -> None:
-    """Clear cached JWKS keys (for tests)."""
-    global _jwks_cache, _jwks_fetched_at, _jwks_last_forced_refresh
-    _jwks_cache = {}
-    _jwks_fetched_at = 0.0
-    _jwks_last_forced_refresh = 0.0
+    """Clear cached EntraJWKS validators (for tests)."""
+    _validators.clear()
 
 
-async def _get_jwks(tenant_id: str, force_refresh: bool = False) -> dict:
-    """Fetch and cache Entra ID JWKS with ``asyncio.Lock`` and ``kid``-miss refresh."""
-    global _jwks_cache, _jwks_fetched_at, _jwks_last_forced_refresh
-    async with _jwks_lock:
-        now = time.monotonic()
-        if not force_refresh and _jwks_cache and (now - _jwks_fetched_at) < _JWKS_TTL:
-            return _jwks_cache
-        if force_refresh and _jwks_cache and (now - _jwks_last_forced_refresh) < _JWKS_REFRESH_MIN_INTERVAL:
-            return _jwks_cache
-
-        jwks_url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
-        async with get_async_client(timeout=5.0) as client:
-            resp = await client.get(jwks_url)
-            resp.raise_for_status()
-            data = resp.json()
-        _jwks_cache = data
-        _jwks_fetched_at = now
-        if force_refresh:
-            _jwks_last_forced_refresh = now
-        return _jwks_cache
+def _get_validator(tenant_id: str, audiences: tuple[str, ...]) -> EntraJWTValidator:
+    key = (tenant_id, audiences)
+    validator = _validators.get(key)
+    if validator is None:
+        validator = EntraJWTValidator(
+            tenant_id=tenant_id,
+            allowed_audiences=audiences,
+            client_id=get_client_id(),
+            client_secret=get_client_secret(),
+        )
+        _validators[key] = validator
+    return validator
 
 
 def _extract_roles_from_claims(claims: dict) -> tuple[list[ConsoleRole], list[str]]:
@@ -261,14 +251,15 @@ def _extract_roles_from_claims(claims: dict) -> tuple[list[ConsoleRole], list[st
         if role in raw_roles or not role_map.get(role, set()).isdisjoint(group_set):
             resolved.append(role)  # type: ignore[arg-type]
 
-    # Normalize: non-admin roles always include operations_viewer read capability if granted any console role.
     if resolved and "operations_viewer" not in resolved:
         resolved.append("operations_viewer")
     return resolved, sorted(group_set)
 
 
-async def validate_jwt_token(token: str, *, expected_nonce: Optional[str] = None) -> AuthenticatedUser:
-    """Validate an Entra ID RS256 JWT (or dev mock sentinel token when enabled)."""
+async def validate_jwt_token(
+    token: str, *, expected_nonce: Optional[str] = None
+) -> AuthenticatedUser:
+    """Validate an Entra ID RS256 JWT via ``EntraJWTValidator`` (or dev mock token)."""
     if is_mock_auth_enabled():
         persona = resolve_mock_persona(token)
         if persona is not None:
@@ -291,62 +282,49 @@ async def validate_jwt_token(token: str, *, expected_nonce: Optional[str] = None
             detail="Entra authentication is not configured.",
         )
 
-    try:
-        unverified_header = jwt.get_unverified_header(token)
-    except JWTError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid bearer token header.",
-        ) from exc
+    valid_audiences = tuple(sorted({a for a in (audience, get_client_id()) if a}))
+    validator = _get_validator(tenant_id, valid_audiences)
 
-    kid = unverified_header.get("kid")
-    jwks = await _get_jwks(tenant_id, force_refresh=False)
-    keys = jwks.get("keys", [])
-    matching_key = next((k for k in keys if k.get("kid") == kid), None)
-    if matching_key is None:
-        jwks = await _get_jwks(tenant_id, force_refresh=True)
-        matching_key = next((k for k in jwks.get("keys", []) if k.get("kid") == kid), None)
-
-    if matching_key is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Token signing key not found in Entra JWKS.",
-        )
-
-    valid_issuers = [
-        f"https://login.microsoftonline.com/{tenant_id}/v2.0",
-        f"https://sts.windows.net/{tenant_id}/",
-    ]
-    valid_audiences = [a for a in {audience, get_client_id()} if a]
-
-    claims = None
-    last_err: Optional[Exception] = None
-    for iss in valid_issuers:
-        for aud in valid_audiences:
+    custom_factory = get_custom_client_factory()
+    if custom_factory is not None:
+        async with get_async_client(timeout=5.0) as client:
+            validator._http_client = client
             try:
-                claims = jwt.decode(
-                    token,
-                    matching_key,
-                    algorithms=["RS256"],
-                    audience=aud,
-                    issuer=iss,
-                )
-                break
-            except JWTError as exc:
-                last_err = exc
-        if claims is not None:
-            break
+                principal = await validator.validate_token(token)
+            except IdentityProviderUnavailable as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Identity provider keys unavailable.",
+                ) from exc
+            except (AuthError, AuthorizationError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=str(exc),
+                ) from exc
+            finally:
+                validator._http_client = None
+    else:
+        try:
+            principal = await validator.validate_token(token)
+        except IdentityProviderUnavailable as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Identity provider keys unavailable.",
+            ) from exc
+        except (AuthError, AuthorizationError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=str(exc),
+            ) from exc
 
-    if claims is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired Entra token.",
-        ) from last_err
-
+    claims = principal.raw_claims
     if browser_auth() is not None:
         scope = os.getenv("PLATFORM_AUTH_API_SCOPE", "Console.Access")
         if claims.get("tid") != tenant_id or scope not in str(claims.get("scp") or "").split():
-            raise HTTPException(401, "Valid delegated Console access token required.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Valid delegated Console access token required.",
+            )
 
     if expected_nonce is not None:
         token_nonce = str(claims.get("nonce") or "")
@@ -363,9 +341,11 @@ async def validate_jwt_token(token: str, *, expected_nonce: Optional[str] = None
             detail="Caller does not hold any Admin Console role.",
         )
 
-    oid = str(claims.get("oid") or claims.get("sub") or "")
-    email = str(claims.get("preferred_username") or claims.get("upn") or claims.get("email") or "")
-    name = str(claims.get("name") or email or oid)
+    oid = str(claims.get("oid") or claims.get("sub") or principal.oid)
+    email = str(
+        claims.get("preferred_username") or claims.get("upn") or claims.get("email") or principal.email
+    )
+    name = str(claims.get("name") or principal.name or email or oid)
     if not oid or not email:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -403,7 +383,7 @@ async def get_current_user(
     request: Request,
     authorization: Optional[str] = Header(default=None),
 ) -> AuthenticatedUser:
-    """Authenticate caller from Bearer token or ``ac_session`` HttpOnly cookie."""
+    """Authenticate caller from Bearer token, ``BrowserAuth`` Redis session, or ``ac_session``."""
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
         if not token:
@@ -418,18 +398,32 @@ async def get_current_user(
         session_id = request.cookies.get(auth.session_cookie, "")
         record = await run_in_threadpool(auth.manager.get_session, session_id)
         if not record:
-            raise HTTPException(401, "Session expired or invalid.")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired or invalid.",
+            )
         record["groups"] = await auth.groups(record)
         roles, groups = _extract_roles_from_claims(record)
         if not roles:
-            raise HTTPException(403, "Caller does not hold any Admin Console role.")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Caller does not hold any Admin Console role.",
+            )
         if request.method not in {"GET", "HEAD", "OPTIONS"} and not await run_in_threadpool(
             auth.manager.verify_csrf_token, session_id, request.headers.get("X-CSRF-Token")
         ):
-            raise HTTPException(403, "Missing or invalid CSRF token.")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Missing or invalid CSRF token.",
+            )
         return AuthenticatedUser(
-            oid=record["oid"], email=record["email"], name=record["name"],
-            roles=roles, groups=groups, auth_via="cookie", browser_session_id=session_id,
+            oid=record["oid"],
+            email=record["email"],
+            name=record["name"],
+            roles=roles,
+            groups=groups,
+            auth_via="cookie",
+            browser_session_id=session_id,
         )
 
     session_id = request.cookies.get(SESSION_COOKIE_NAME)

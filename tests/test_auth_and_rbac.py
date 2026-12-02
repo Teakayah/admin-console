@@ -6,10 +6,10 @@ import json
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import jwt
 
 from src.config import DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, validate_startup_config
 from src.http_client import set_http_client_factory
@@ -141,10 +141,26 @@ def test_entra_oidc_pkce_flow_and_jwks_kid_rotation(console_env, monkeypatch):
     padded = raw_b64 + "=" * (-len(raw_b64) % 4)
     nonce = json.loads(base64.urlsafe_b64decode(padded))["nonce"]
 
+    old_token = jwt.encode(
+        {
+            "iss": "https://login.microsoftonline.com/tenant-abc/v2.0",
+            "aud": "client-console-xyz",
+            "tid": "tenant-abc",
+            "oid": "entra-oid-00",
+            "preferred_username": "entra.op@research-org.ca",
+            "name": "Entra Operator",
+            "roles": ["service_operator"],
+            "exp": 4102444800,
+        },
+        priv_pem,
+        algorithm="RS256",
+        headers={"kid": "old-kid-1"},
+    )
     id_token = jwt.encode(
         {
             "iss": "https://login.microsoftonline.com/tenant-abc/v2.0",
             "aud": "client-console-xyz",
+            "tid": "tenant-abc",
             "oid": "entra-oid-99",
             "preferred_username": "entra.op@research-org.ca",
             "name": "Entra Operator",
@@ -163,13 +179,16 @@ def test_entra_oidc_pkce_flow_and_jwks_kid_rotation(console_env, monkeypatch):
             return httpx.Response(200, json={"id_token": id_token, "access_token": id_token})
         if request.url.path.endswith("/discovery/v2.0/keys"):
             jwks_calls["count"] += 1
-            # First call returns old kid, second (forced refresh) returns rotated kid!
+            # First call returns old kid, second (forced refresh on kid miss) returns rotated kid!
             if jwks_calls["count"] == 1:
                 return httpx.Response(200, json={"keys": [jwk_v1]})
             return httpx.Response(200, json={"keys": [jwk_v2]})
         return httpx.Response(404)
 
     set_http_client_factory(lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    # Seed JWKS cache with old-kid-1, then rotate to rotated-kid-2 during OIDC callback
+    assert client.get("/api/v1/auth/me", headers=_auth(old_token)).status_code == 200
 
     cb = client.get(
         f"/api/v1/auth/callback?code=authcode-123&state={state}",

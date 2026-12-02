@@ -21,7 +21,9 @@ from src.services.dispatcher import (
     dispatch_mutating_action,
     fetch_active_brand_profile,
     proxy_scoped_read,
+    resolve_and_validate_target_env,
 )
+from src.store import get_store, sanitize_details
 
 router = APIRouter(prefix="/api/v1/console", tags=["console-actions"])
 
@@ -680,3 +682,118 @@ async def get_table_api_onboarding(
             "delegated_scope": "TableData.Read",
             "workload_role": "TableData.Workload.Read",
         }
+
+
+# ---------------------------------------------------------------------------
+# Write-Behind Outbox Dead-Letter Queue (DLQ) inspection & retry
+# ---------------------------------------------------------------------------
+
+
+@router.get("/dlq")
+async def list_dlq_entries(
+    request: Request,
+    env: str = Query(default="development"),
+    limit: int = Query(default=100, ge=1, le=200),
+    user: AuthenticatedUser = Depends(require_console_role("operations_viewer")),
+):
+    """Inspect dead-lettered write-behind outbox items in ``stream:pending_sync:dlq``."""
+    cid = get_request_correlation_id(request)
+    resolve_and_validate_target_env(
+        env_param=env,
+        header_target_env=None,
+        user=user,
+        required_role="operations_viewer",
+    )
+    entries = get_store().inspect_dlq(count=limit)
+    sanitized = [
+        {
+            "dlq_id": e.get("dlq_id"),
+            "op": e.get("op"),
+            "table": e.get("table"),
+            "pk_field": e.get("pk_field"),
+            "pk_value": e.get("pk_value"),
+            "attempts": e.get("attempts"),
+            "error": e.get("error"),
+            "failed_at": e.get("failed_at"),
+            "correlation_id": e.get("correlation_id"),
+        }
+        for e in entries
+    ]
+    return {"environment": env, "correlation_id": cid, "entries": sanitized}
+
+
+@router.post("/actions/dlq/{dlq_id}/retry", response_model=ActionDispatchResult)
+async def retry_dlq_entry(
+    dlq_id: str,
+    request: Request,
+    env: Optional[str] = Query(default="development"),
+    x_target_environment: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None),
+    user: AuthenticatedUser = Depends(require_console_role("service_operator")),
+):
+    """Re-queue a dead-lettered outbox item back onto ``stream:pending_sync``."""
+    safe_id = _validate_segment(dlq_id.replace("-", "_"), "dlq_id")
+    del safe_id  # validated format; Redis stream IDs use `<ms>-<seq>`
+    if not re.match(r"^[0-9]+-[0-9]+$", dlq_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid DLQ stream entry ID.",
+        )
+    cid = get_request_correlation_id(request)
+    env_cfg = resolve_and_validate_target_env(
+        env_param=env,
+        header_target_env=x_target_environment,
+        user=user,
+        required_role="service_operator",
+    )
+    store = get_store()
+    if idempotency_key:
+        cached = store.idempotency.check(
+            actor=user.oid,
+            action=f"dlq.retry:{env_cfg.name}",
+            idempotency_key=idempotency_key,
+            payload={"dlq_id": dlq_id},
+        )
+        if cached is not None:
+            cached_resp = dict(cached["body"])
+            cached_resp["idempotent_replay"] = True
+            cached_resp["correlation_id"] = cid
+            return ActionDispatchResult(**cached_resp)
+
+    requeued = store.retry_dlq_entry(dlq_id)
+    if requeued is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"DLQ entry '{dlq_id}' not found.",
+        )
+
+    store.record_audit_event(
+        correlation_id=cid,
+        environment=env_cfg.name,
+        actor_email=user.email,
+        actor_role=user.primary_role,
+        action="outbox.dlq_retry",
+        resource=f"dlq:{dlq_id}",
+        outcome="success",
+        details=sanitize_details({"table": requeued["table"], "pk_value": requeued["pk_value"]}),
+    )
+    result = ActionDispatchResult(
+        correlation_id=cid,
+        environment=env_cfg.name,
+        service="admin-console",
+        action="outbox.dlq_retry",
+        outcome="success",
+        status_code=200,
+        idempotent_replay=False,
+        downstream_result=requeued,
+    )
+    if idempotency_key:
+        store.idempotency.record(
+            actor=user.oid,
+            action=f"dlq.retry:{env_cfg.name}",
+            idempotency_key=idempotency_key,
+            payload={"dlq_id": dlq_id},
+            status_code=200,
+            body=result.model_dump(),
+        )
+    return result

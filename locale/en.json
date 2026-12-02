@@ -97,7 +97,16 @@
     "idempotency_placeholder": "Auto-generated or custom key",
     "dispatch_success": "Action completed ({status}). Correlation ID: {cid}",
     "dispatch_replay": "Returned cached idempotent result. Correlation ID: {cid}",
-    "dispatch_error": "Action failed: {detail}"
+    "dispatch_error": "Action failed: {detail}",
+    "dlq_card_title": "Write-Behind Outbox — Dead-Letter Queue (DLQ)",
+    "dlq_card_desc": "Inspect failed warehouse sync operations in stream:pending_sync:dlq and safely re-queue them.",
+    "dlq_refresh": "Refresh DLQ",
+    "dlq_empty": "Dead-letter queue is empty.",
+    "dlq_retry_btn": "Retry DLQ Entry",
+    "dlq_col_id": "DLQ ID",
+    "dlq_col_table": "Table",
+    "dlq_col_pk": "Record Key",
+    "dlq_col_error": "Error"
   },
   "branding": {
     "title": "Company Branding Studio",
@@ -125,6 +134,7 @@
     "published_by": "Published by {actor}",
     "preview_passed": "WCAG 2.1 AA contrast checks passed.",
     "preview_failed": "Contrast validation warning: review token pairs.",
+    "wcag_status_label": "WCAG AA Contrast Ratio",
     "action_error": "Branding action failed: {detail}"
   },
   "governance": {
