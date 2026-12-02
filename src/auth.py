@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from typing import Callable, Optional
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from jose import JWTError, jwt
+from starlette.concurrency import run_in_threadpool
 
 from src.config import (
     VALID_ROLES,
@@ -22,6 +24,7 @@ from src.config import (
 )
 from src.http_client import get_async_client
 from src.models import ConsoleRole, MockPersona, UserProfile
+from src.platform_auth import browser_auth, portal_demo_session
 from src.store import get_store
 
 logger = logging.getLogger(__name__)
@@ -140,6 +143,7 @@ class AuthenticatedUser:
     csrf_token: Optional[str] = None
     auth_via: str = "bearer"
     auth_mode: str = "entra"
+    browser_session_id: Optional[str] = field(default=None, repr=False)
 
     @property
     def primary_role(self) -> ConsoleRole:
@@ -339,6 +343,11 @@ async def validate_jwt_token(token: str, *, expected_nonce: Optional[str] = None
             detail="Invalid or expired Entra token.",
         ) from last_err
 
+    if browser_auth() is not None:
+        scope = os.getenv("PLATFORM_AUTH_API_SCOPE", "Console.Access")
+        if claims.get("tid") != tenant_id or scope not in str(claims.get("scp") or "").split():
+            raise HTTPException(401, "Valid delegated Console access token required.")
+
     if expected_nonce is not None:
         token_nonce = str(claims.get("nonce") or "")
         if not token_nonce or not hmac.compare_digest(token_nonce, expected_nonce):
@@ -404,6 +413,25 @@ async def get_current_user(
             )
         return await validate_jwt_token(token)
 
+    auth = browser_auth()
+    if auth is not None:
+        session_id = request.cookies.get(auth.session_cookie, "")
+        record = await run_in_threadpool(auth.manager.get_session, session_id)
+        if not record:
+            raise HTTPException(401, "Session expired or invalid.")
+        record["groups"] = await auth.groups(record)
+        roles, groups = _extract_roles_from_claims(record)
+        if not roles:
+            raise HTTPException(403, "Caller does not hold any Admin Console role.")
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and not await run_in_threadpool(
+            auth.manager.verify_csrf_token, session_id, request.headers.get("X-CSRF-Token")
+        ):
+            raise HTTPException(403, "Missing or invalid CSRF token.")
+        return AuthenticatedUser(
+            oid=record["oid"], email=record["email"], name=record["name"],
+            roles=roles, groups=groups, auth_via="cookie", browser_session_id=session_id,
+        )
+
     session_id = request.cookies.get(SESSION_COOKIE_NAME)
     if session_id:
         sess = get_store().get_session(session_id)
@@ -423,6 +451,14 @@ async def get_current_user(
             auth_via="cookie",
             auth_mode=sess.get("auth_mode", "entra"),
         )
+        _enforce_csrf_if_cookie(request, user)
+        return user
+
+    csrf = await portal_demo_session(request)
+    if csrf:
+        user = await validate_jwt_token("mock-admin")
+        user.auth_via = "cookie"
+        user.csrf_token = csrf
         _enforce_csrf_if_cookie(request, user)
         return user
 

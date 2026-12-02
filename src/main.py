@@ -15,6 +15,7 @@ from src.config import (
     validate_startup_config,
 )
 from src.correlation import CorrelationIdMiddleware
+from src.platform_auth import browser_auth
 from src.routers import actions, auth_router, health, overview
 from src.store import get_store
 
@@ -74,6 +75,7 @@ class SecurityHeadersMiddleware:
 async def lifespan(app: FastAPI):
     """Validate fail-closed config and initialize StateStore on startup."""
     validate_startup_config()
+    browser_auth()
     get_store()
     yield
 

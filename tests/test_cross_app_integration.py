@@ -29,6 +29,7 @@ REPOS_ROOT = Path(__file__).resolve().parents[2]
 PORTAL_REPO = REPOS_ROOT / "dataportal"
 DICTIONARY_REPO = REPOS_ROOT / "datadictionnary-joint-demo"
 TABLE_API_REPO = REPOS_ROOT / "table-data-api"
+PLATFORM_CORE_SOURCE = REPOS_ROOT / "data-platform-common" / "packages" / "platform-core" / "src"
 
 
 class _OutageSwitchTransport(httpx.AsyncBaseTransport):
@@ -82,6 +83,8 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Wire all 4 real FastAPI apps in-process with isolated temp DBs and ASGI transports."""
     if not (PORTAL_REPO.exists() and DICTIONARY_REPO.exists() and TABLE_API_REPO.exists()):
         pytest.skip("Sibling repositories not present in standalone checkout")
+    if PLATFORM_CORE_SOURCE.is_dir():
+        monkeypatch.syspath_prepend(str(PLATFORM_CORE_SOURCE))
 
     # Ensure dev mock auth across all 4 apps
     monkeypatch.setenv("ENVIRONMENT", "development")
@@ -227,6 +230,26 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     portal_db_mod.reset_connections()
     dict_admin_mod._ADMIN_AUDIT_EVENTS.clear()
     dict_admin_mod._IDEMPOTENCY_CACHE.clear()
+
+
+def test_console_reuses_only_the_admin_portal_demo_session(full_platform, tmp_path, monkeypatch):
+    portal, console = full_platform["portal"], full_platform["console"]
+    secret = tmp_path / "handoff-key"
+    secret.write_text("local-test-key-for-demo-session-only", encoding="ascii")
+    monkeypatch.setenv("DD_DEMO_HANDOFF_SECRET_FILE", str(secret))
+    monkeypatch.setenv("DD_DEMO_HANDOFF_PORTAL_URL", "http://portal.local")
+
+    for persona, expected in [("finance", 401), ("admin", 200)]:
+        assert portal.post("/api/v1/auth/mock-login", json={"persona": persona}).status_code == 200
+        console.cookies.set("dd_portal_session", portal.cookies.get("dd_portal_session"))
+        user = console.get("/api/v1/auth/me")
+        assert user.status_code == expected
+
+    assert user.json()["primary_role"] == "admin"
+    csrf = user.json()["csrf_token"]
+    assert console.post("/api/v1/auth/logout").status_code == 403
+    assert console.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf}).status_code == 200
+    assert console.get("/api/v1/auth/me").status_code == 401
 
 
 def test_cross_app_scenario_1_and_2_live_aggregation_and_partial_outage(full_platform) -> None:

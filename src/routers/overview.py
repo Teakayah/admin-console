@@ -22,7 +22,8 @@ async def list_environments(
     registry = load_environments_registry()
     summaries: list[EnvironmentSummary] = []
     for env_name, cfg in registry.items():
-        caller_roles = user.effective_roles_for_environment(cfg.allowed_roles)
+        scoped_roles = cfg.roles_allowed_for(user.groups)
+        caller_roles = user.effective_roles_for_environment(scoped_roles)
         summaries.append(
             EnvironmentSummary(
                 name=env_name,
@@ -30,13 +31,13 @@ async def list_environments(
                 label_fr=cfg.label_fr,
                 allowed_roles=list(cfg.allowed_roles),
                 caller_roles=caller_roles,
-                can_view=user.can_perform_in_environment("operations_viewer", cfg.allowed_roles),
-                can_operate=user.can_perform_in_environment("service_operator", cfg.allowed_roles),
+                can_view=user.can_perform_in_environment("operations_viewer", scoped_roles),
+                can_operate=user.can_perform_in_environment("service_operator", scoped_roles),
                 can_admin_brand=user.can_perform_in_environment(
-                    "brand_administrator", cfg.allowed_roles
+                    "brand_administrator", scoped_roles
                 ),
                 can_approve_access=user.can_perform_in_environment(
-                    "access_approver", cfg.allowed_roles
+                    "access_approver", scoped_roles
                 ),
                 diagnostics_links=cfg.diagnostics_links,
             )

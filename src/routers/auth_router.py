@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from src.auth import (
     CSRF_COOKIE_NAME,
@@ -38,6 +39,7 @@ from src.config import (
 )
 from src.http_client import get_async_client
 from src.models import MockLoginRequest, MockPersona, UserProfile
+from src.platform_auth import browser_auth, portal_demo_session
 from src.store import get_store
 
 logger = logging.getLogger(__name__)
@@ -127,13 +129,16 @@ def _allowed_envs_for_user(user: AuthenticatedUser) -> list[str]:
     return [
         env_name
         for env_name, cfg in registry.items()
-        if user.effective_roles_for_environment(cfg.allowed_roles)
+        if user.effective_roles_for_environment(cfg.roles_allowed_for(user.groups))
     ]
 
 
 @router.get("/login")
 async def login(return_to: Optional[str] = Query(default="/")):
     """Start Entra ID OIDC Authorization Code + PKCE flow."""
+    auth = browser_auth()
+    if auth is not None:
+        return await run_in_threadpool(auth.login, return_to)
     tenant_id = get_tenant_id()
     client_id = get_client_id()
     if not tenant_id or not client_id:
@@ -197,6 +202,9 @@ async def auth_callback(
     if not code or not state:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing code or state.")
 
+    auth = browser_auth()
+    if auth is not None:
+        return await run_in_threadpool(auth.callback, request, code, state)
     cookie_val = request.cookies.get(_OIDC_STATE_COOKIE, "")
     try:
         state_payload = _verify_oidc_state(cookie_val, state)
@@ -341,6 +349,10 @@ async def get_session_status(user: Optional[AuthenticatedUser] = Depends(try_get
 @router.post("/logout")
 async def logout(request: Request, response: Response):
     """Revoke server-side session, clear cookies, and provide Entra RP-initiated logout URL."""
+    auth = browser_auth()
+    if auth is not None:
+        logout_url = await run_in_threadpool(auth.sign_out, request, response)
+        return {"status": "signed_out", "logout_url": logout_url}
     session_id = request.cookies.get(SESSION_COOKIE_NAME)
     if session_id:
         sess = get_store().get_session(session_id)
@@ -352,6 +364,9 @@ async def logout(request: Request, response: Response):
                     detail="Missing or invalid X-CSRF-Token.",
                 )
             get_store().delete_session(session_id)
+    else:
+        if await portal_demo_session(request, logout=True):
+            response.delete_cookie("dd_portal_session", path="/", samesite="lax")
 
     _clear_session_cookies(response)
     tenant_id = get_tenant_id()

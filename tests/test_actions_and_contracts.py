@@ -1,11 +1,73 @@
 """Tests for 409 environment mismatch, Idempotency-Key, X-Correlation-ID, and action proxies."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import httpx
+
+from src import auth as console_auth
+from src.config import EnvironmentConfig
 from src.config import DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
+from src.http_client import set_http_client_factory
+from src import platform_auth
+from src.services import dispatcher
 
 
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def test_shared_session_delegates_only_with_the_target_environment_role(console_env, monkeypatch):
+    client, _ = console_env
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("PLATFORM_AUTH_ENABLED", "true")
+    scope = "api://portal-staging/Portal.Access"
+    requests = []
+
+    def acquire(session_id, scopes, *, expected_oid):
+        assert (session_id, scopes, expected_oid) == ("fixture", (scope,), "operator")
+        return {"access_token": "fixture-portal-token"}
+
+    async def groups(record):
+        return ["staging-operators"]
+
+    auth = SimpleNamespace(
+        session_cookie="fixture-session", groups=groups, manager=SimpleNamespace(
+            get_session=lambda _: {
+                "oid": "operator", "email": "operator@example.test", "name": "Operator",
+                "roles": ["service_operator"], "groups": [],
+            },
+            verify_csrf_token=lambda _, value: value == "fixture-csrf", acquire_token_silent=acquire,
+        ),
+    )
+    monkeypatch.setattr(console_auth, "browser_auth", lambda: auth)
+    monkeypatch.setattr(platform_auth, "browser_auth", lambda: auth)
+    envs = {
+        name: EnvironmentConfig(
+            name, name, name, "https://portal.test", "https://dictionary.test", "https://table-api.test",
+            role_groups={"service_operator": frozenset({f"{name}-operators"})},
+            delegated_scopes={"portal": scope},
+        )
+        for name in ("staging", "production")
+    }
+    monkeypatch.setattr(dispatcher, "get_environment_config", envs.get)
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(200, json={"status": "started"})
+
+    set_http_client_factory(
+        lambda timeout: httpx.AsyncClient(
+            base_url="https://portal.test", transport=httpx.MockTransport(receive), timeout=timeout,
+        )
+    )
+    client.cookies.set("fixture-session", "fixture")
+    headers = {"X-CSRF-Token": "fixture-csrf"}
+    assert client.post("/api/v1/console/actions/portal/pbi-sync?env=staging", headers=headers).status_code == 200
+    assert client.post("/api/v1/console/actions/portal/pbi-sync?env=production", headers=headers).status_code == 403
+    assert len(requests) == 1
+    assert requests[0].headers["Authorization"] == "Bearer fixture-portal-token"
+    assert requests[0].headers["X-Target-Environment"] == "staging"
 
 
 def test_wrong_environment_returns_409_before_and_after_dispatch(console_env):

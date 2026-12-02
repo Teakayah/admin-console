@@ -18,6 +18,7 @@ from src.config import (
 )
 from src.http_client import get_async_client
 from src.models import ActionDispatchResult, ConsoleRole
+from src.platform_auth import downstream_bearer
 from src.store import get_store, sanitize_details
 
 
@@ -55,7 +56,7 @@ def resolve_and_validate_target_env(
             detail=f"Role '{required_role}' is required for this action.",
         )
 
-    if not user.can_perform_in_environment(required_role, env_cfg.allowed_roles):
+    if not user.can_perform_in_environment(required_role, env_cfg.roles_allowed_for(user.groups)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Role is not authorized to perform '{required_role}' actions in '{target_env}'.",
@@ -132,8 +133,9 @@ async def dispatch_mutating_action(
     }
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
-    if user.raw_token:
-        headers["Authorization"] = f"Bearer {user.raw_token}"
+    token = await downstream_bearer(user, env_cfg, service_key)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     timeout = get_downstream_action_timeout()
     try:
@@ -250,9 +252,10 @@ async def proxy_scoped_read(
         required_role=required_role,
     )
     base_url = env_cfg.service_url(service_key)
-    headers = {"X-Correlation-ID": correlation_id}
-    if user.raw_token:
-        headers["Authorization"] = f"Bearer {user.raw_token}"
+    headers = {"X-Correlation-ID": correlation_id, "X-Target-Environment": env_cfg.name}
+    token = await downstream_bearer(user, env_cfg, service_key)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     try:
         async with get_async_client(

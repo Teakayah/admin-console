@@ -22,6 +22,7 @@ from src.models import (
     ServiceStatusValue,
 )
 from src.store import get_store, sanitize_details, utc_now_iso
+from src.platform_auth import downstream_bearer
 
 DOWNSTREAM_SERVICES = ("portal", "dictionary_api", "table_data_api")
 
@@ -33,7 +34,7 @@ def _require_env_viewer(env_name: str, user: AuthenticatedUser) -> EnvironmentCo
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Unknown target environment '{env_name}'.",
         )
-    if not user.can_perform_in_environment("operations_viewer", env_cfg.allowed_roles):
+    if not user.can_perform_in_environment("operations_viewer", env_cfg.roles_allowed_for(user.groups)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"User roles are not permitted in environment '{env_name}'.",
@@ -66,9 +67,10 @@ async def _fetch_single_status(
     checked_at = utc_now_iso()
     prior = store.get_health_snapshot(env_cfg.name, service_key)
 
-    headers = {"X-Correlation-ID": correlation_id}
-    if user.raw_token:
-        headers["Authorization"] = f"Bearer {user.raw_token}"
+    headers = {"X-Correlation-ID": correlation_id, "X-Target-Environment": env_cfg.name}
+    token = await downstream_bearer(user, env_cfg, service_key)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     try:
         async with get_async_client(base_url=base_url, timeout=timeout) as client:
@@ -270,9 +272,10 @@ async def _fetch_service_audit(
     timeout: float,
 ) -> tuple[str, list[dict[str, Any]], Optional[str]]:
     base_url = env_cfg.service_url(service_key)
-    headers = {"X-Correlation-ID": correlation_id}
-    if user.raw_token:
-        headers["Authorization"] = f"Bearer {user.raw_token}"
+    headers = {"X-Correlation-ID": correlation_id, "X-Target-Environment": env_cfg.name}
+    token = await downstream_bearer(user, env_cfg, service_key)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
 
     params: dict[str, Any] = {"limit": limit}
     if filter_correlation_id:

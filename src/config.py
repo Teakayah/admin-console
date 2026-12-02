@@ -99,6 +99,10 @@ def is_mock_auth_enabled() -> bool:
     )
 
 
+def platform_auth_enabled() -> bool:
+    return not is_mock_auth_enabled() and os.environ.get("PLATFORM_AUTH_ENABLED", "").lower() == "true"
+
+
 def get_tenant_id() -> str:
     """Return Entra tenant ID for Admin Console."""
     return (
@@ -240,6 +244,16 @@ class EnvironmentConfig:
     table_data_api_url: str
     diagnostics_links: dict[str, str] = field(default_factory=dict)
     allowed_roles: tuple[str, ...] = VALID_ROLES
+    delegated_scopes: dict[str, str] = field(default_factory=dict)
+    role_groups: dict[str, frozenset[str]] = field(default_factory=dict)
+
+    def roles_allowed_for(self, groups: list[str]) -> tuple[str, ...]:
+        if not platform_auth_enabled():
+            return self.allowed_roles
+        return tuple(
+            role for role in self.allowed_roles
+            if not self.role_groups.get(role, frozenset()).isdisjoint(groups)
+        )
 
     def service_url(self, service: str) -> str:
         """Return base URL for ``portal``, ``dictionary_api``, or ``table_data_api``."""
@@ -307,6 +321,20 @@ def load_environments_registry() -> dict[str, EnvironmentConfig]:
         for k, v in diag_raw.items():
             if v:
                 diag_links[str(k)] = _validate_service_url(str(v), f"{norm_name}.diagnostics_links.{k}")
+        role_groups = item.get("role_groups") or {}
+        delegated_scopes = item.get("delegated_scopes") or {}
+        if not isinstance(role_groups, dict) or any(
+            role not in VALID_ROLES or not isinstance(groups, list)
+            or not all(isinstance(group, str) and group.strip() for group in groups)
+            for role, groups in role_groups.items()
+        ):
+            raise ValueError(f"Invalid environment role groups for '{norm_name}'.")
+        if not isinstance(delegated_scopes, dict) or any(
+            service not in {"portal", "dictionary_api", "table_data_api"}
+            or not isinstance(scope, str) or not scope.strip() or any(ch.isspace() for ch in scope)
+            for service, scope in delegated_scopes.items()
+        ):
+            raise ValueError(f"Invalid delegated scopes for '{norm_name}'.")
 
         registry[norm_name] = EnvironmentConfig(
             name=norm_name,
@@ -321,6 +349,8 @@ def load_environments_registry() -> dict[str, EnvironmentConfig]:
             ),
             diagnostics_links=diag_links,
             allowed_roles=roles,
+            role_groups={role: frozenset(groups) for role, groups in role_groups.items()},
+            delegated_scopes=delegated_scopes,
         )
     return registry
 
@@ -349,4 +379,5 @@ def validate_startup_config() -> None:
             "Missing required production Entra OIDC settings: " + ", ".join(missing)
         )
     # Validates STATE_SIGNING_KEY is present and non-default.
-    get_state_signing_key()
+    if not platform_auth_enabled():
+        get_state_signing_key()
