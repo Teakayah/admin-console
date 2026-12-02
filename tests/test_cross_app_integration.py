@@ -629,3 +629,423 @@ def test_cross_app_scenario_6_viewer_denied_and_wrong_env_409(full_platform) -> 
     ):
         r_down_409 = console.post(svc_path, json=payload, headers=_auth(token)) if "quotas" not in svc_path else console.put(svc_path, json=payload, headers=_auth(token))
         assert r_down_409.status_code == 409, f"Expected 409 from downstream on {svc_path}, got {r_down_409.status_code}: {r_down_409.text}"
+
+
+def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify full multi-replica write-behind round-trip across all 4 standardized apps.
+
+    For each app: write on Replica 1 -> instant merged read on Replica 2 (Redis overlay + RO DuckDB) ->
+    PlatformSyncWorker drains stream:pending_sync to InMemoryWarehouseSink -> XACK clears PEL ->
+    RO DuckDB snapshot rebuild -> Redis overlay pruned -> Replica 2 reloads stale snapshot ->
+    fresh pod with empty Redis rehydrates cleanly from RO DuckDB snapshot.
+    """
+    if not (PORTAL_REPO.exists() and DICTIONARY_REPO.exists() and TABLE_API_REPO.exists()):
+        pytest.skip("Sibling repositories not present in standalone checkout")
+    if PLATFORM_CORE_SOURCE.is_dir():
+        monkeypatch.syspath_prepend(str(PLATFORM_CORE_SOURCE))
+
+    from platform_core.admin import AUDIT_TABLE_NAME as PLATFORM_AUDIT_TABLE, AdminAuditStore, AuditEvent
+    from platform_core.db import ReadOnlyDuckDBManager, build_snapshot_db
+    from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore
+    from platform_core.preferences import THEME_PREFERENCES_TABLE, ThemePreferenceStore
+    from platform_core.sync_worker import InMemoryWarehouseSink, PlatformSyncWorker
+    from src.store import AUDIT_TABLE_NAME, DURABLE_TABLES as AC_DURABLE_TABLES, StateStore
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    monkeypatch.setenv("DEMO_DATA", "true")
+    monkeypatch.setenv("TENANT_ID", "test-tenant")
+    monkeypatch.setenv("CLIENT_ID", "test-client")
+
+    # ------------------------------------------------------------------
+    # 1. Admin Console: Replica 1 ASGI write -> Replica 2 merged read ->
+    #    PlatformSyncWorker drain + XACK -> RO DuckDB rebuild + prune -> fresh pod
+    # ------------------------------------------------------------------
+    ac_redis = InMemoryRedisClient()
+    ac_snap = tmp_path / "ac_ro.duckdb"
+    ac_sink = InMemoryWarehouseSink()
+    build_snapshot_db(
+        ac_snap,
+        {AUDIT_TABLE_NAME: [], THEME_PREFERENCES_TABLE: []},
+        "2026-12-01T10:00:00+00:00",
+        generation=0,
+    )
+    ac_store_1 = reset_store(redis_client=ac_redis, snapshot_path=ac_snap)
+    assert ac_store_1 is not None
+    ac_store_2 = StateStore(redis_client=ac_redis, snapshot_path=ac_snap)
+    reset_jwks_cache()
+    clear_http_overrides()
+
+    # Minimal healthy portal transport so the Console action writes an audited event cleanly
+    from fastapi import FastAPI as _FastAPI
+    _mini_portal = _FastAPI()
+
+    @_mini_portal.post("/api/v1/admin/pbi-sync")
+    def _mini_pbi_sync():
+        return {"status": "triggered", "job_id": "pbi-mr-1"}
+
+    register_service_transport("http://portal.local", httpx.ASGITransport(app=_mini_portal))
+    env_cfg = tmp_path / "envs_mr.yaml"
+    env_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "environments": {
+                    "development": {
+                        "label_en": "Development",
+                        "label_fr": "Développement",
+                        "portal_url": "http://portal.local",
+                        "dictionary_api_url": "http://dictionary.local",
+                        "table_data_api_url": "http://table-api.local",
+                        "allowed_roles": ["service_operator", "admin"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ENVIRONMENTS_CONFIG", str(env_cfg))
+
+    try:
+        with TestClient(console_app) as c1:
+            r_ac = c1.post(
+                "/api/v1/console/actions/portal/pbi-sync?env=development",
+                headers={**_auth("mock-service-operator"), "X-Correlation-ID": "cid-mr-ac"},
+            )
+            assert r_ac.status_code == 200
+        ThemePreferenceStore(ac_store_1.outbox, ac_store_1.db_manager, principal_id="oid-mr-1").save("dark")
+
+        # Instant merged read on Replica 2 (from Redis overlay while RO DuckDB is still empty)
+        assert ac_store_2.db_manager.read_table(AUDIT_TABLE_NAME) == []
+        rep2_events = ac_store_2.list_audit_events(correlation_id="cid-mr-ac")
+        assert len(rep2_events) == 1
+        assert rep2_events[0]["action"] == "portal.pbi_sync"
+        assert ThemePreferenceStore(ac_store_2.outbox, ac_store_2.db_manager, principal_id="oid-mr-1").load() == "dark"
+
+        # PlatformSyncWorker drains stream:pending_sync to warehouse + XACK
+        ac_worker = ac_store_1.create_sync_worker(sink=ac_sink, consumer_name="ac-worker-mr")
+        ac_drain = ac_worker.drain_once(count=50)
+        assert ac_drain.acked == 2
+        assert ac_drain.dlq == 0
+        # PEL is empty after XACK
+        assert ac_redis.xreadgroup(
+            "admin-console-sync-workers", "ac-worker-mr", {ac_store_1.outbox.stream_name: "0"}, count=10
+        ) == []
+        assert len(ac_sink.fetch_table_rows(AUDIT_TABLE_NAME)) == 1
+        assert len(ac_sink.fetch_table_rows(THEME_PREFERENCES_TABLE)) == 1
+
+        # RO DuckDB snapshot rebuild + Redis overlay pruned
+        ac_rebuild = ac_worker.rebuild_ro_snapshot(ac_snap, AC_DURABLE_TABLES, duckdb_manager=ac_store_1.db_manager)
+        assert ac_rebuild.generation >= 1
+        assert ac_rebuild.pruned_counts[AUDIT_TABLE_NAME] == 1
+        assert ac_rebuild.pruned_counts[THEME_PREFERENCES_TABLE] == 1
+        assert ac_redis.hgetall(ac_store_1.outbox.overlay_key(AUDIT_TABLE_NAME)) == {}
+        assert ac_redis.hgetall(ac_store_1.outbox.overlay_key(THEME_PREFERENCES_TABLE)) == {}
+
+        # Replica 2 detects stale generation -> auto-reloads RO snapshot -> reads durable data
+        assert len(ac_store_2.list_audit_events(correlation_id="cid-mr-ac")) == 1
+
+        # Fresh pod with brand-new empty Redis rehydrates cleanly from RO DuckDB snapshot
+        ac_fresh = StateStore(redis_client=InMemoryRedisClient(), snapshot_path=ac_snap)
+        try:
+            assert len(ac_fresh.list_audit_events(correlation_id="cid-mr-ac")) == 1
+            assert ThemePreferenceStore(ac_fresh.outbox, ac_fresh.db_manager, principal_id="oid-mr-1").load() == "dark"
+        finally:
+            ac_fresh.close()
+    finally:
+        clear_http_overrides()
+        ac_store_2.close()
+        reset_store()
+        reset_jwks_cache()
+
+    # ------------------------------------------------------------------
+    # 2. Table Data API: Replica 1 ASGI write -> Replica 2 ASGI read ->
+    #    PlatformSyncWorker drain + XACK -> RO DuckDB rebuild + prune -> fresh pod
+    # ------------------------------------------------------------------
+    monkeypatch.setenv("TABLE_DATA_API_FACTORY_ONLY", "1")
+    table_mods = _import_isolated_repo(TABLE_API_REPO, "src.main")
+    table_cfg_mod = table_mods["src.config"]
+    table_store_mod = table_mods["src.store"]
+    table_redis = InMemoryRedisClient()
+    table_snap = tmp_path / "table_mr.duckdb"
+    table_sink = InMemoryWarehouseSink()
+    table_settings = table_cfg_mod.Settings(
+        environment="development",
+        enable_mock_auth=True,
+        warehouse_backend="synthetic",
+        snapshot_path=str(table_snap),
+        export_dir=str(tmp_path / "table_exports"),
+        seed_default_policies=True,
+        cursor_signing_secret="test-cross-app-cursor-secret-32-bytes!",
+    )
+    table_store_1 = table_store_mod.StateStore(
+        redis_client=table_redis,
+        snapshot_path=table_snap,
+        warehouse_sink=table_sink,
+        environment="development",
+        seed_defaults=True,
+    )
+    table_worker = table_store_1.build_sync_worker(sink=table_sink, consumer_name="tda-worker-mr")
+    assert table_worker.drain_once(count=100).acked > 0
+    init_rebuild = table_worker.rebuild_ro_snapshot(
+        table_snap, table_store_mod.DURABLE_TABLES, duckdb_manager=table_store_1.db_manager
+    )
+    assert init_rebuild.generation >= 1
+
+    table_store_2 = table_store_mod.StateStore(
+        redis_client=table_redis,
+        snapshot_path=table_snap,
+        warehouse_sink=table_sink,
+        environment="development",
+        seed_defaults=False,
+    )
+    table_app_1 = table_mods["src.main"].create_app(settings=table_settings, store=table_store_1)
+    table_app_2 = table_mods["src.main"].create_app(settings=table_settings, store=table_store_2)
+    try:
+        with TestClient(table_app_1) as t1, TestClient(table_app_2) as t2:
+            up = t1.post(
+                "/api/v1/admin/datasets",
+                json={
+                    "catalog": "prod_catalog",
+                    "schema": "ops",
+                    "table": "replica_roundtrip",
+                    "classification": "internal",
+                    "allowed_columns": ["id", "metric"],
+                    "max_page_size": 100,
+                    "export_enabled": True,
+                    "status": "approved",
+                },
+                headers={**_auth("mock-access-approver"), "X-Target-Environment": "development"},
+            )
+            assert up.status_code == 201
+
+            # Instant merged read on Replica 2 via HTTP before worker runs
+            ds_r2 = t2.get("/api/v1/admin/datasets", headers=_auth("mock-ops-viewer")).json()
+            assert any(d["dataset_id"] == "prod_catalog.ops.replica_roundtrip" for d in ds_r2)
+
+            # Drain + XACK + rebuild RO DuckDB + prune overlay
+            t_drain = table_worker.drain_once(count=100)
+            assert t_drain.acked >= 1
+            assert t_drain.dlq == 0
+            assert table_redis.xreadgroup(
+                "platform-sync-workers", "tda-worker-mr", {table_store_1.outbox.stream_name: "0"}, count=10
+            ) == []
+            t_rebuild = table_worker.rebuild_ro_snapshot(
+                table_snap, table_store_mod.DURABLE_TABLES, duckdb_manager=table_store_1.db_manager
+            )
+            assert t_rebuild.generation >= 2
+            assert table_redis.hgetall(table_store_1.outbox.overlay_key("dataset_policies")) == {}
+
+            # Replica 2 auto-reloads SnapshotOutOfDate and serves dataset from rebuilt RO DuckDB
+            ds_r2_after = t2.get("/api/v1/admin/datasets", headers=_auth("mock-ops-viewer")).json()
+            assert any(d["dataset_id"] == "prod_catalog.ops.replica_roundtrip" for d in ds_r2_after)
+
+        # Fresh pod rehydrates from RO DuckDB with empty Redis
+        fresh_table_store = table_store_mod.StateStore(
+            redis_client=InMemoryRedisClient(),
+            snapshot_path=table_snap,
+            environment="development",
+            seed_defaults=False,
+        )
+        try:
+            loaded = fresh_table_store.get_dataset_policy("prod_catalog.ops.replica_roundtrip")
+            assert loaded is not None and loaded["allowed_columns"] == ["id", "metric"]
+        finally:
+            fresh_table_store.close()
+    finally:
+        table_store_1.close()
+        table_store_2.close()
+
+    # ------------------------------------------------------------------
+    # 3. Data Portal: Replica 1 ASGI write -> Replica 2 merged read ->
+    #    PlatformSyncWorker drain + XACK -> RO DuckDB rebuild + prune -> fresh pod
+    # ------------------------------------------------------------------
+    portal_snap = tmp_path / "portal_mr.duckdb"
+    monkeypatch.setenv("USER_DATA_PATH", str(portal_snap))
+    portal_mods = _import_isolated_repo(PORTAL_REPO, "src.main")
+    portal_db_mod = portal_mods["src.db"]
+    portal_db_mod.reset_connections()
+    saved_src = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "src" or k.startswith("src.")}
+    sys.modules.update(portal_mods)
+    try:
+        portal_rt = portal_db_mod.get_runtime(str(portal_snap))
+    finally:
+        for k in [n for n in list(sys.modules) if n == "src" or n.startswith("src.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_src)
+    portal_app = portal_mods["src.main"].app
+    portal_rep2_ro = ReadOnlyDuckDBManager(portal_snap)
+    portal_rep2_outbox = WriteBehindStore(portal_rt.redis, overlay_prefix="portal_overlay")
+    try:
+        with TestClient(portal_app) as p1:
+            req_resp = p1.post(
+                "/api/v1/portal/access-requests",
+                json={
+                    "asset_type": "workspace",
+                    "asset_id": "ws-finance-treasury",
+                    "justification": "Multi-replica roundtrip check",
+                },
+                headers=_auth("mock-research"),
+            )
+            assert req_resp.status_code == 201
+            req_id = req_resp.json()["request_id"]
+
+            # Replica 2 merged read sees the new access request immediately from Redis overlay
+            base_r2, gen_r2 = portal_rep2_ro.read_table_with_generation("access_requests")
+            merged_r2 = portal_rep2_outbox.read_merged(
+                "access_requests", base_r2, "request_id", snapshot_generation=gen_r2
+            )
+            assert any(r["request_id"] == req_id for r in merged_r2)
+
+            # Drain + XACK + rebuild RO DuckDB + prune overlay
+            p_drain = portal_rt.sync_worker.drain_once(count=500)
+            assert p_drain.acked >= 1
+            assert p_drain.dlq == 0
+            assert portal_rt.redis.xreadgroup(
+                "platform-sync-workers", "portal-sync-worker-1", {portal_rt.outbox.stream_name: "0"}, count=10
+            ) == []
+            if isinstance(portal_rt.sink, InMemoryWarehouseSink):
+                for tbl in portal_db_mod.DEMO_UC_TABLES:
+                    portal_rt.sink.tables.setdefault(tbl, {})
+            p_rebuild = portal_rt.sync_worker.rebuild_ro_snapshot(
+                portal_snap, portal_db_mod.ALL_SNAPSHOT_TABLES, duckdb_manager=portal_rt.ro_db
+            )
+            assert p_rebuild.generation >= 1
+            assert portal_rt.redis.hgetall(portal_rt.outbox.overlay_key("access_requests")) == {}
+
+            # Stale Replica 2 catches SnapshotOutOfDate -> swaps snapshot -> reads from RO DuckDB
+            stale_base, stale_gen = portal_rep2_ro.read_table_with_generation("access_requests")
+            with pytest.raises(SnapshotOutOfDate):
+                portal_rep2_outbox.read_merged(
+                    "access_requests", stale_base, "request_id", snapshot_generation=stale_gen
+                )
+            portal_rep2_ro.swap_snapshot(portal_snap)
+            fresh_base, fresh_gen = portal_rep2_ro.read_table_with_generation("access_requests")
+            assert any(
+                r["request_id"] == req_id
+                for r in portal_rep2_outbox.read_merged(
+                    "access_requests", fresh_base, "request_id", snapshot_generation=fresh_gen
+                )
+            )
+
+            # Also verify Portal HTTP GET /api/v1/admin/audit auto-swaps and succeeds
+            audit_get = p1.get("/api/v1/admin/audit", headers=_auth("mock-ops-viewer"))
+            assert audit_get.status_code == 200
+
+        # Fresh pod rehydrates cleanly with empty Redis
+        portal_fresh_ro = ReadOnlyDuckDBManager(portal_snap)
+        try:
+            assert any(r["request_id"] == req_id for r in portal_fresh_ro.read_table("access_requests"))
+        finally:
+            portal_fresh_ro.close()
+    finally:
+        portal_rep2_ro.close()
+        portal_db_mod.reset_connections()
+
+    # ------------------------------------------------------------------
+    # 4. Data Dictionary: Replica 1 ASGI write -> Replica 2 merged read ->
+    #    PlatformSyncWorker drain + XACK -> RO DuckDB rebuild + prune -> fresh pod
+    # ------------------------------------------------------------------
+    monkeypatch.setenv("WRITE_BEHIND_ENABLED", "true")
+    dict_wb_mod_name = "src.db.write_behind"
+    dict_mods = _import_isolated_repo(DICTIONARY_REPO, "src.api.main", runtime_modules=(dict_wb_mod_name,))
+    monkeypatch.setitem(sys.modules, dict_wb_mod_name, dict_mods[dict_wb_mod_name])
+    dict_wb_mod = dict_mods[dict_wb_mod_name]
+    dict_admin_mod = dict_mods["src.api.routers.admin"]
+    dict_admin_mod.reset_admin_state()
+    monkeypatch.setattr(dict_admin_mod, "_get_user_data_reader", lambda: None)
+    monkeypatch.setattr(dict_admin_mod, "_get_user_data_writer", lambda: None)
+
+    dict_redis = InMemoryRedisClient()
+    dict_snap = tmp_path / "dict_mr.duckdb"
+    dict_tables = (*dict_wb_mod.DURABLE_TABLES, PLATFORM_AUDIT_TABLE)
+    build_snapshot_db(
+        dict_snap,
+        {tbl: [] for tbl in dict_tables},
+        "2026-12-01T10:00:00+00:00",
+        generation=0,
+    )
+    dict_rt_1 = dict_wb_mod.DictionaryWriteBehindRuntime(redis_client=dict_redis, snapshot_path=dict_snap)
+    dict_rt_2 = dict_wb_mod.DictionaryWriteBehindRuntime(redis_client=dict_redis, snapshot_path=dict_snap)
+    dict_wb_mod.set_write_behind_runtime(dict_rt_1)
+    dict_sink = InMemoryWarehouseSink()
+    dict_worker = PlatformSyncWorker(
+        redis_client=dict_redis,
+        sink=dict_sink,
+        outbox=dict_rt_1.outbox,
+        group_name="dd-sync-workers",
+        consumer_name="dd-worker-mr",
+    )
+    dict_app = dict_mods["src.api.main"].app
+    try:
+        with TestClient(dict_app) as d1:
+            flush_resp = d1.post(
+                "/api/v1/admin/groups-cache/flush",
+                headers={
+                    **_auth("mock-service-operator"),
+                    "X-Target-Environment": "development",
+                    "X-Correlation-ID": "cid-mr-dict",
+                },
+            )
+            assert flush_resp.status_code == 200
+        dict_rt_1.upsert(
+            "table_metadata_overrides",
+            {
+                "table_full_name": "main.finance.gl",
+                "description": "General ledger balances",
+                "steward_email": "steward@research-org.ca",
+                "updated_by": "steward@research-org.ca",
+                "updated_at": "2026-12-01T10:05:00+00:00",
+            },
+            actor="steward@research-org.ca",
+            correlation_id="cid-mr-dict",
+        )
+
+        # Replica 2 reads merged state immediately from Redis overlay
+        rep2_ovr = dict_rt_2.read_merged("table_metadata_overrides")
+        assert len(rep2_ovr) == 1
+        assert rep2_ovr[0]["description"] == "General ledger balances"
+        rep2_audit = AdminAuditStore(dict_rt_2.outbox, db_manager=dict_rt_2.snapshot).list_events(
+            correlation_id="cid-mr-dict"
+        )
+        assert len(rep2_audit) == 1
+
+        # Drain + XACK + rebuild RO DuckDB + prune overlay
+        d_drain = dict_worker.drain_once(count=50)
+        assert d_drain.acked == 2
+        assert d_drain.dlq == 0
+        assert dict_redis.xreadgroup(
+            "dd-sync-workers", "dd-worker-mr", {dict_rt_1.outbox.stream_name: "0"}, count=10
+        ) == []
+        d_rebuild = dict_worker.rebuild_ro_snapshot(dict_snap, dict_tables, duckdb_manager=dict_rt_1.snapshot)
+        assert d_rebuild.generation >= 1
+        assert dict_redis.hgetall(dict_rt_1.outbox.overlay_key("table_metadata_overrides")) == {}
+        assert dict_redis.hgetall(dict_rt_1.outbox.overlay_key(PLATFORM_AUDIT_TABLE)) == {}
+
+        # Replica 2 catches SnapshotOutOfDate and reloads snapshot cleanly
+        assert len(dict_rt_2.read_merged("table_metadata_overrides")) == 1
+        dict_wb_mod.set_write_behind_runtime(dict_rt_2)
+        with TestClient(dict_app) as d2:
+            d2_audit = d2.get(
+                "/api/v1/admin/audit?correlation_id=cid-mr-dict",
+                headers=_auth("mock-ops-viewer"),
+            )
+            assert d2_audit.status_code == 200
+            assert any(e["correlation_id"] == "cid-mr-dict" for e in d2_audit.json())
+
+        # Fresh pod rehydrates cleanly from RO DuckDB snapshot with empty Redis
+        dict_fresh = dict_wb_mod.DictionaryWriteBehindRuntime(
+            redis_client=InMemoryRedisClient(), snapshot_path=dict_snap
+        )
+        try:
+            assert len(dict_fresh.read_merged("table_metadata_overrides")) == 1
+            fresh_events = AdminAuditStore(dict_fresh.outbox, db_manager=dict_fresh.snapshot).list_events(
+                correlation_id="cid-mr-dict"
+            )
+            assert len(fresh_events) == 1
+        finally:
+            dict_fresh.snapshot.close()
+    finally:
+        dict_rt_1.snapshot.close()
+        dict_rt_2.snapshot.close()
+        dict_wb_mod.reset_write_behind_runtime()
+        dict_admin_mod.reset_admin_state()
