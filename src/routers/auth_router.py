@@ -88,13 +88,13 @@ def _verify_oidc_state(cookie_val: str, expected_state: str) -> dict:
 def _issue_session_cookies(
     response: Response, *, session_id: str, csrf_token: str, max_age: int
 ) -> None:
-    is_prod = get_environment() == "production"
+    is_secure = get_environment() != "development"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=session_id,
         httponly=True,
         samesite="lax",
-        secure=is_prod,
+        secure=is_secure,
         path="/",
         max_age=max_age,
     )
@@ -103,16 +103,16 @@ def _issue_session_cookies(
         value=csrf_token,
         httponly=False,
         samesite="lax",
-        secure=is_prod,
+        secure=is_secure,
         path="/",
         max_age=max_age,
     )
 
 
 def _clear_session_cookies(response: Response) -> None:
-    is_prod = get_environment() == "production"
-    response.delete_cookie(SESSION_COOKIE_NAME, path="/", samesite="lax", secure=is_prod)
-    response.delete_cookie(CSRF_COOKIE_NAME, path="/", samesite="lax", secure=is_prod)
+    is_secure = get_environment() != "development"
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/", samesite="lax", secure=is_secure)
+    response.delete_cookie(CSRF_COOKIE_NAME, path="/", samesite="lax", secure=is_secure)
 
 
 def _allowed_envs_for_user(user: AuthenticatedUser) -> list[str]:
@@ -173,7 +173,7 @@ async def login(return_to: Optional[str] = Query(default="/")):
         value=signed,
         httponly=True,
         samesite="lax",
-        secure=get_environment() == "production",
+        secure=get_environment() != "development",
         path="/",
         max_age=_OIDC_STATE_TTL,
     )
@@ -239,6 +239,9 @@ async def auth_callback(
         )
 
     user = await validate_jwt_token(raw_token, expected_nonce=state_payload.get("nonce"))
+    old_session = request.cookies.get(SESSION_COOKIE_NAME)
+    if old_session:
+        get_store().delete_session(old_session)
     session_id, csrf_token = new_session_credentials()
     ttl = get_session_ttl_seconds()
     get_store().create_session(
@@ -258,7 +261,12 @@ async def auth_callback(
         url=_sanitize_return_to(state_payload.get("return_to")),
         status_code=status.HTTP_302_FOUND,
     )
-    resp.delete_cookie(_OIDC_STATE_COOKIE, path="/")
+    resp.delete_cookie(
+        _OIDC_STATE_COOKIE,
+        path="/",
+        samesite="lax",
+        secure=get_environment() != "development",
+    )
     _issue_session_cookies(resp, session_id=session_id, csrf_token=csrf_token, max_age=ttl)
     return resp
 

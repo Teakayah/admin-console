@@ -40,6 +40,8 @@ def test_helm_values_match_schema_and_platform_app_standards():
     assert values["redis"]["auth"]["enabled"] is True
     assert values["redis"]["persistence"]["appendonly"] is True
     assert values["syncWorker"]["replicas"] == 1
+    assert values["persistence"]["accessMode"] == "ReadWriteMany"
+    assert values["config"]["ADMIN_CONSOLE_API_URL"] == "http://admin-console-api:8010"
 
     # Negative schema checks
     bad_mock = copy.deepcopy(values)

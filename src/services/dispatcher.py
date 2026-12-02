@@ -1,6 +1,8 @@
 """Auditable admin action dispatcher with role/environment guards and Redis idempotency."""
 from __future__ import annotations
 
+import json
+import uuid
 from typing import Any, Optional
 
 import httpx
@@ -97,18 +99,42 @@ async def dispatch_mutating_action(
     }
     scoped_action = f"{action_name}:{env_cfg.name}"
 
+    idem_redis_key: Optional[str] = None
+    idem_payload_hash: Optional[str] = None
+    idem_reservation: Optional[str] = None
+
     if idempotency_key:
-        cached = store.idempotency.check(
-            actor=user.oid,
-            action=scoped_action,
-            idempotency_key=idempotency_key,
-            payload=idemp_payload,
+        idem_redis_key = store.idempotency._redis_key(user.oid, scoped_action, idempotency_key)
+        idem_payload_hash = store.idempotency.compute_payload_hash(idemp_payload)
+        idem_reservation = json.dumps(
+            {"payload_hash": idem_payload_hash, "pending": uuid.uuid4().hex}
         )
-        if cached is not None:
+        if not store.redis.set(
+            idem_redis_key,
+            idem_reservation,
+            nx=True,
+            ex=store.idempotency.ttl_seconds,
+        ):
+            cached = store.idempotency.check(
+                actor=user.oid,
+                action=scoped_action,
+                idempotency_key=idempotency_key,
+                payload=idemp_payload,
+            )
+            if cached is None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency reservation changed. Retry the request.",
+                )
             cached_resp = dict(cached["body"])
             cached_resp["idempotent_replay"] = True
             cached_resp["correlation_id"] = correlation_id
             return ActionDispatchResult(**cached_resp)
+
+    def _release_reservation() -> None:
+        if idem_redis_key and idem_reservation:
+            if store.redis.get(idem_redis_key) == idem_reservation:
+                store.redis.delete(idem_redis_key)
 
     base_url = env_cfg.service_url(service_key)
     headers: dict[str, str] = {
@@ -117,7 +143,11 @@ async def dispatch_mutating_action(
     }
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
-    token = await downstream_bearer(user, env_cfg, service_key)
+    try:
+        token = await downstream_bearer(user, env_cfg, service_key)
+    except Exception:
+        _release_reservation()
+        raise
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -131,6 +161,7 @@ async def dispatch_mutating_action(
                 headers=headers,
             )
     except httpx.HTTPError as exc:
+        _release_reservation()
         store.record_audit_event(
             correlation_id=correlation_id,
             environment=env_cfg.name,
@@ -147,6 +178,7 @@ async def dispatch_mutating_action(
         ) from exc
 
     if resp.status_code >= 400:
+        _release_reservation()
         detail = _safe_error_detail(resp)
         outcome = (
             "conflict"
@@ -203,15 +235,25 @@ async def dispatch_mutating_action(
         downstream_result=downstream_data,
     )
 
-    if idempotency_key:
-        store.idempotency.record(
-            actor=user.oid,
-            action=scoped_action,
-            idempotency_key=idempotency_key,
-            payload=idemp_payload,
-            status_code=resp.status_code,
-            body=result.model_dump(),
+    if idem_redis_key and idem_reservation and idem_payload_hash:
+        completed = json.dumps(
+            {
+                "payload_hash": idem_payload_hash,
+                "status_code": resp.status_code,
+                "body": result.model_dump(),
+            },
+            default=str,
         )
+        if not store.redis.compare_and_set(
+            idem_redis_key,
+            idem_reservation,
+            completed,
+            ttl_seconds=store.idempotency.ttl_seconds,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency reservation expired before the response was saved.",
+            )
 
     return result
 

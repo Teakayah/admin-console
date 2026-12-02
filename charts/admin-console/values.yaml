@@ -76,7 +76,7 @@ pdb:
 
 persistence:
   enabled: true
-  accessMode: ReadWriteOnce
+  accessMode: ReadWriteMany
   size: 5Gi
   storageClassName: ""
   mountPath: /var/data/snapshots
@@ -118,7 +118,7 @@ config:
   LOG_LEVEL: INFO
   AIRGAPPED_MODE: "true"
   PORT: "8010"
-  ADMIN_CONSOLE_API_URL: "http://127.0.0.1:8010"
+  ADMIN_CONSOLE_API_URL: "http://admin-console-api:8010"
   SNAPSHOT_DB_PATH: "/var/data/snapshots/admin_console_ro.duckdb"
   DOWNSTREAM_STATUS_TIMEOUT_SECONDS: "3.0"
   DOWNSTREAM_ACTION_TIMEOUT_SECONDS: "10.0"

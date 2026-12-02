@@ -747,53 +747,54 @@ async def retry_dlq_entry(
         required_role="service_operator",
     )
     store = get_store()
+
+    def _run_dlq_retry() -> tuple[int, dict[str, Any]]:
+        requeued = store.retry_dlq_entry(dlq_id)
+        if requeued is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"DLQ entry '{dlq_id}' not found.",
+            )
+        store.record_audit_event(
+            correlation_id=cid,
+            environment=env_cfg.name,
+            actor_email=user.email,
+            actor_role=user.primary_role,
+            action="outbox.dlq_retry",
+            resource=f"dlq:{dlq_id}",
+            outcome="success",
+            details=sanitize_details({"table": requeued["table"], "pk_value": requeued["pk_value"]}),
+        )
+        res = ActionDispatchResult(
+            correlation_id=cid,
+            environment=env_cfg.name,
+            service="admin-console",
+            action="outbox.dlq_retry",
+            outcome="success",
+            status_code=200,
+            idempotent_replay=False,
+            downstream_result=requeued,
+        )
+        return 200, res.model_dump()
+
     if idempotency_key:
-        cached = store.idempotency.check(
+        already_cached = store.idempotency.check(
             actor=user.oid,
             action=f"dlq.retry:{env_cfg.name}",
             idempotency_key=idempotency_key,
             payload={"dlq_id": dlq_id},
         )
-        if cached is not None:
-            cached_resp = dict(cached["body"])
+        if already_cached is not None:
+            cached_resp = dict(already_cached["body"])
             cached_resp["idempotent_replay"] = True
             cached_resp["correlation_id"] = cid
             return ActionDispatchResult(**cached_resp)
 
-    requeued = store.retry_dlq_entry(dlq_id)
-    if requeued is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"DLQ entry '{dlq_id}' not found.",
-        )
-
-    store.record_audit_event(
-        correlation_id=cid,
-        environment=env_cfg.name,
-        actor_email=user.email,
-        actor_role=user.primary_role,
-        action="outbox.dlq_retry",
-        resource=f"dlq:{dlq_id}",
-        outcome="success",
-        details=sanitize_details({"table": requeued["table"], "pk_value": requeued["pk_value"]}),
+    outcome = store.idempotency.execute(
+        _run_dlq_retry,
+        actor=user.oid,
+        action=f"dlq.retry:{env_cfg.name}",
+        idempotency_key=idempotency_key,
+        payload={"dlq_id": dlq_id},
     )
-    result = ActionDispatchResult(
-        correlation_id=cid,
-        environment=env_cfg.name,
-        service="admin-console",
-        action="outbox.dlq_retry",
-        outcome="success",
-        status_code=200,
-        idempotent_replay=False,
-        downstream_result=requeued,
-    )
-    if idempotency_key:
-        store.idempotency.record(
-            actor=user.oid,
-            action=f"dlq.retry:{env_cfg.name}",
-            idempotency_key=idempotency_key,
-            payload={"dlq_id": dlq_id},
-            status_code=200,
-            body=result.model_dump(),
-        )
-    return result
+    return ActionDispatchResult(**outcome["body"])
