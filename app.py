@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -65,7 +66,6 @@ def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[
 def main() -> None:
     st.set_page_config(
         page_title="Internal Admin Console",
-        page_icon="🛡️",
         layout="wide",
     )
 
@@ -91,6 +91,7 @@ def main() -> None:
     brand_profile = _resolve_brand_profile(client, env_name)
     theme_mode = get_theme_mode(brand_profile["default_theme_mode"], preferences=theme_prefs)
     inject_theme_css(brand_profile, theme_mode=theme_mode)
+    st.html(Path(__file__).parent / "src" / "ui" / "editorial.css")
 
     if not user:
         header_state = render_header(
@@ -105,15 +106,13 @@ def main() -> None:
             st.session_state["ac_locale"] = header_state["locale"]
             st.rerun()
 
-        st.caption(translate("app.eyebrow", locale=locale))
-        st.markdown(f"### {translate('auth.headline', locale=locale)}")
-        st.write(translate("auth.subcopy", locale=locale))
+        intro, action = st.columns([6, 4], gap="large")
+        with intro, st.container(key="platform_signin_intro"):
+            st.title(translate("auth.headline", locale=locale), anchor=False)
+            st.write(translate("auth.subcopy", locale=locale))
 
         redirect = urlsplit(get_redirect_uri())
         auth_url = f"{redirect.scheme}://{redirect.netloc}/api/v1/auth/login" if session_status.get("entra_configured") else None
-        if not session_status.get("entra_configured"):
-            st.info(translate("auth.entra_unconfigured", locale=locale))
-
         personas = client.list_mock_personas() if session_status.get("mock_auth_enabled") else []
         persona_items = [
             {
@@ -123,11 +122,17 @@ def main() -> None:
             }
             for p in personas
         ]
-        selected_auth = render_signin_view(
-            locale=locale,
-            auth_url=auth_url,
-            dev_personas=persona_items,
-        )
+        with action, st.container(key="platform_signin_panel"):
+            if auth_url:
+                st.subheader(translate("auth.sign_in_entra", locale=locale), anchor=False)
+            elif not persona_items:
+                st.info(translate("auth.entra_unconfigured", locale=locale))
+            selected_auth = render_signin_view(
+                locale=locale,
+                auth_url=auth_url,
+                dev_personas=persona_items,
+                show_heading=False,
+            )
         if selected_auth and selected_auth != "entra":
             try:
                 client.mock_login(selected_auth)
@@ -179,7 +184,6 @@ def main() -> None:
         st.session_state["ac_tab"] = header_state["tab"]
         st.rerun()
 
-    # Environment selector bar + role badge
     environments = client.list_environments()
     env_by_name = {e["name"]: e for e in environments}
     env_names = list(env_by_name.keys()) or ["development"]
@@ -187,33 +191,32 @@ def main() -> None:
         env_name = env_names[0]
         st.session_state["ac_env"] = env_name
 
-    env_col, role_col = st.columns([2, 2])
-    with env_col:
+    active_tab = st.session_state["ac_tab"]
+    active_env_meta = env_by_name.get(env_name, {})
+    env_label = str(active_env_meta.get("label_fr" if locale == "fr" else "label_en", env_name))
+    st.title(translate(f"{active_tab}.title", locale=locale), anchor=False)
+    with st.container(key="admin_context", horizontal=True, vertical_alignment="bottom"):
         chosen_env = st.selectbox(
             translate("app.environment_label", locale=locale),
             options=env_names,
             index=env_names.index(env_name),
             format_func=lambda n: str(
-                env_by_name[n].get("label_fr" if locale == "fr" else "label_en", n)
+                env_by_name.get(n, {}).get("label_fr" if locale == "fr" else "label_en", n)
             ),
             key="ac_env_selector",
+            width=310,
         )
         if chosen_env != env_name:
             st.session_state["ac_env"] = chosen_env
             st.rerun()
-    with role_col:
-        st.markdown(
-            f"**{translate('app.role_badge_prefix', locale=locale)}:** `{role_label}`"
-        )
+        if active_tab == "overview":
+            st.button(translate("overview.refresh", locale=locale), key="overview_refresh_btn")
 
     if env_name == "production":
         st.warning(translate("app.production_warning", locale=locale))
 
-    active_env_meta = env_by_name.get(env_name, {})
-    active_tab = st.session_state["ac_tab"]
-
     if active_tab == "overview":
-        render_overview_panel(client, env_name=env_name, locale=locale)
+        render_overview_panel(client, env_name=env_name, env_label=env_label, locale=locale)
     elif active_tab == "operations":
         render_operations_panel(
             client,

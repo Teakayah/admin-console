@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import logging
 import uuid
+from html import escape
 from typing import Any
 
 import streamlit as st
-from platform_ui.chrome import render_confirmation_modal
+from platform_ui.chrome import build_brand_logo_html, render_confirmation_modal
 from platform_ui.tokens import contrast_ratio, validate_palette_contrast
 
 from src.config import DEFAULT_BRAND_PROFILE, DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
@@ -23,6 +24,20 @@ def _extract_error(resp) -> str:
         return f"HTTP {resp.status_code}"
 
 
+def _render_brand_samples(profile: dict[str, Any], *, locale: str) -> None:
+    """Show validated light and dark color samples using the shared logo renderer."""
+    logo = build_brand_logo_html(profile, locale=locale)
+    name = escape(profile["company_name"])
+    for column, mode in zip(st.columns(2), ("light", "dark"), strict=True):
+        tokens = profile[f"{mode}_tokens"]
+        label = escape(translate(f"app.theme_{mode}", locale=locale))
+        column.html(
+            f'<div class="admin-brand-sample" style="--sample-paper:{tokens["paper"]};'
+            f'--sample-ink:{tokens["ink"]};--sample-accent:{tokens["accent"]};">'
+            f'<p>{label}</p><div class="platform-brand">{logo}<strong>{name}</strong></div></div>'
+        )
+
+
 def render_branding_panel(
     client: ConsoleBackendClient,
     *,
@@ -33,7 +48,6 @@ def render_branding_panel(
     locale: str = "en",
 ) -> None:
     """Render Branding Studio with WCAG 2.1 AA contrast validation and version management."""
-    st.subheader(translate("branding.title", locale=locale))
     st.caption(translate("branding.subtitle", locale=locale))
 
     feedback = st.session_state.pop("brand_feedback", None)
@@ -98,7 +112,7 @@ def render_branding_panel(
     base_light = dict(active_brand.get("light_tokens") or DEFAULT_LIGHT_TOKENS)
     base_dark = dict(active_brand.get("dark_tokens") or DEFAULT_DARK_TOKENS)
 
-    st.markdown(f"#### {translate('branding.editor_title', locale=locale)}")
+    st.header(translate("branding.editor_title", locale=locale), anchor=False)
     company_name = st.text_input(
         translate("branding.company_name", locale=locale),
         value=str(active_brand.get("company_name") or DEFAULT_BRAND_PROFILE["company_name"]),
@@ -176,23 +190,6 @@ def render_branding_panel(
     edited_light = {**base_light, "paper": light_paper.strip(), "ink": light_ink.strip(), "accent": light_accent.strip()}
     edited_dark = {**base_dark, "paper": dark_paper.strip(), "ink": dark_ink.strip(), "accent": dark_accent.strip()}
 
-    # Local WCAG 2.1 AA contrast indicator
-    try:
-        light_ratio = contrast_ratio(edited_light["ink"], edited_light["paper"])
-        dark_ratio = contrast_ratio(edited_dark["ink"], edited_dark["paper"])
-        all_passed, _checks = validate_palette_contrast(edited_light, edited_dark)
-        st.caption(
-            f"{translate('branding.wcag_status_label', locale=locale)}: "
-            f"Light {light_ratio:.2f}:1 | Dark {dark_ratio:.2f}:1"
-        )
-        if not all_passed:
-            st.warning(translate("branding.preview_failed", locale=locale))
-        else:
-            st.success(translate("branding.preview_passed", locale=locale))
-    except ValueError as exc:
-        logger.warning("Invalid brand color value during contrast check (%s)", type(exc).__name__)
-        st.error(translate("branding.preview_failed", locale=locale))
-
     payload = {
         "company_name": company_name.strip() or "Data Platform",
         "logo_url": logo_url.strip() or "/logo-mark.svg",
@@ -202,6 +199,25 @@ def render_branding_panel(
         "light_tokens": edited_light,
         "dark_tokens": edited_dark,
     }
+
+    # Validate color values before passing them into the preview's CSS.
+    try:
+        light_ratio = contrast_ratio(edited_light["ink"], edited_light["paper"])
+        dark_ratio = contrast_ratio(edited_dark["ink"], edited_dark["paper"])
+        all_passed, _checks = validate_palette_contrast(edited_light, edited_dark)
+        _render_brand_samples(payload, locale=locale)
+        st.caption(
+            f"{translate('branding.wcag_status_label', locale=locale)}: "
+            f"{translate('app.theme_light', locale=locale)} {light_ratio:.2f}:1 · "
+            f"{translate('app.theme_dark', locale=locale)} {dark_ratio:.2f}:1"
+        )
+        if not all_passed:
+            st.warning(translate("branding.preview_failed", locale=locale))
+        else:
+            st.success(translate("branding.preview_passed", locale=locale))
+    except ValueError as exc:
+        logger.warning("Invalid brand color value during contrast check (%s)", type(exc).__name__)
+        st.error(translate("branding.preview_failed", locale=locale))
 
     b1, b2, b3 = st.columns(3)
     with b1:
@@ -241,7 +257,7 @@ def render_branding_panel(
             st.rerun()
 
     st.divider()
-    st.markdown(f"#### {translate('branding.versions_title', locale=locale)}")
+    st.header(translate("branding.versions_title", locale=locale), anchor=False)
     prof_resp = client.request("GET", "/api/v1/console/brand/profiles", params={"env": env_name})
     if prof_resp.status_code == 200:
         profiles = prof_resp.json()

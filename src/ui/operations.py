@@ -85,7 +85,6 @@ def render_operations_panel(
     locale: str = "en",
 ) -> None:
     """Render Service Operations panel with confirmation flow and safe idempotent retry."""
-    st.subheader(translate("operations.title", locale=locale))
     st.caption(translate("operations.subtitle", locale=locale, env=env_name))
 
     feedback = st.session_state.pop("ops_feedback", None)
@@ -132,8 +131,8 @@ def render_operations_panel(
             st.rerun()
 
     c1, c2 = st.columns(2)
-    with c1:
-        st.markdown(f"#### {translate('operations.portal_card_title', locale=locale)}")
+    with c1, st.container(key="admin_operation_portal"):
+        st.header(translate("operations.portal_card_title", locale=locale), anchor=False)
         st.caption(translate("operations.portal_card_desc", locale=locale))
         if st.button(
             translate("operations.trigger_pbi_sync", locale=locale),
@@ -150,8 +149,8 @@ def render_operations_panel(
             )
             st.rerun()
 
-    with c2:
-        st.markdown(f"#### {translate('operations.dict_card_title', locale=locale)}")
+    with c2, st.container(key="admin_operation_dictionary"):
+        st.header(translate("operations.dict_card_title", locale=locale), anchor=False)
         st.caption(translate("operations.dict_card_desc", locale=locale))
         b1, b2 = st.columns(2)
         with b1:
@@ -207,7 +206,7 @@ def render_operations_panel(
             st.rerun()
 
     st.divider()
-    st.markdown(f"#### {translate('operations.exports_card_title', locale=locale)}")
+    st.header(translate("operations.exports_card_title", locale=locale), anchor=False)
     st.caption(translate("operations.exports_card_desc", locale=locale))
     if st.button(translate("operations.refresh_exports", locale=locale), key="ops_refresh_exports"):
         pass
@@ -244,7 +243,7 @@ def render_operations_panel(
         st.warning(_format_api_error(exp_resp))
 
     st.divider()
-    st.markdown(f"#### {translate('operations.dlq_card_title', locale=locale)}")
+    st.header(translate("operations.dlq_card_title", locale=locale), anchor=False)
     st.caption(translate("operations.dlq_card_desc", locale=locale))
     if st.button(translate("operations.dlq_refresh", locale=locale), key="ops_refresh_dlq"):
         pass

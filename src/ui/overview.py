@@ -1,30 +1,95 @@
-"""Overview panel: service health, sync freshness, backlog metrics, partial-outage isolation."""
+"""Service status, sync freshness, and diagnostics for the selected environment."""
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
+from html import escape
+from typing import Any
 
 import streamlit as st
 from platform_ui.chrome import render_status_card
-from platform_ui.i18n import format_number_locale
+from platform_ui.i18n import format_date_locale, format_number_locale
 
 from src.ui.client import ConsoleBackendClient, translate
 
 logger = logging.getLogger(__name__)
 
 
+def _timestamp(raw: Any, *, locale: str) -> str:
+    if not raw:
+        return translate("common.none", locale=locale)
+    try:
+        date = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return str(raw)
+    date = date.astimezone(timezone.utc) if date.tzinfo else date
+    return f"{format_date_locale(date.isoformat(), locale=locale)} · {date:%H:%M:%S} UTC"
+
+
+def _details_list(rows: list[tuple[str, str]], css_class: str) -> None:
+    content = "".join(
+        f"<div><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>"
+        for label, value in rows
+    )
+    st.html(f'<dl class="{css_class}">{content}</dl>')
+
+
+def _render_service(service: dict[str, Any], *, locale: str) -> None:
+    service_key = str(service.get("service") or "unknown")
+    service_name = translate(f"services.{service_key}", locale=locale)
+    status = str(service.get("status") or "unavailable")
+    last_healthy = service.get("last_successful_at")
+    stale = bool(service.get("stale"))
+    failure = service.get("last_failure")
+
+    with st.container(key=f"admin_service_{service_key}"):
+        identity, details = st.columns([3, 7], gap="medium")
+        with identity:
+            render_status_card(
+                status_value=status,
+                service_name=service_name,
+                watermark_iso=_timestamp(last_healthy, locale=locale) if last_healthy else None,
+                locale=locale,
+            )
+        with details:
+            rows = [
+                (translate("overview.last_sync", locale=locale), _timestamp(service.get("last_successful_sync_at"), locale=locale)),
+                (translate("overview.version", locale=locale), str(service.get("version") or translate("common.none", locale=locale))),
+                (translate("overview.git_sha", locale=locale), str(service.get("git_sha") or translate("common.none", locale=locale))),
+            ]
+            if failure:
+                rows.append((translate("overview.last_failure", locale=locale), str(failure)))
+            _details_list(rows, "admin-service-details")
+            if stale:
+                if last_healthy:
+                    st.caption(translate("status.stale_notice", locale=locale, timestamp=_timestamp(last_healthy, locale=locale)))
+                else:
+                    st.caption(translate("status.never_healthy", locale=locale))
+
+            metrics = service.get("metrics") or {}
+            if metrics:
+                with st.expander(translate("overview.metrics", locale=locale)):
+                    _details_list(
+                        [
+                            (key, format_number_locale(value, locale=locale)
+                             if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value))
+                            for key, value in metrics.items()
+                        ],
+                        "admin-service-details",
+                    )
+            if diagnostics_url := service.get("diagnostics_url"):
+                st.link_button(translate("overview.open_diagnostics", locale=locale), str(diagnostics_url))
+
+
 def render_overview_panel(
     client: ConsoleBackendClient,
     *,
     env_name: str,
+    env_label: str,
     locale: str = "en",
 ) -> None:
-    """Render platform health overview across Portal, Dictionary API, and Table Data API."""
-    st.subheader(translate("overview.title", locale=locale))
-    st.caption(translate("overview.subtitle", locale=locale, env=env_name))
-
-    if st.button(translate("overview.refresh", locale=locale), key="overview_refresh_btn"):
-        st.session_state.pop(f"_overview_cache_{env_name}", None)
-
+    """Render platform health while preserving the API's partial-outage states."""
+    st.caption(translate("overview.subtitle", locale=locale, env=env_label))
     try:
         overview = client.get_overview(env_name)
     except Exception as exc:
@@ -32,71 +97,17 @@ def render_overview_panel(
         st.error(translate("overview.load_error", locale=locale))
         return
 
-    overall = str(overview.get("overall_status") or "unavailable")
-    overall_label = translate(f"status.{overall}", locale=locale)
-    checked_at = str(overview.get("checked_at") or "—")
-
-    m1, m2 = st.columns(2)
-    with m1:
-        st.metric(translate("overview.overall_label", locale=locale), overall_label)
-    with m2:
-        st.metric(translate("overview.checked_at", locale=locale), checked_at)
-
-    services = overview.get("services") or []
-    cols = st.columns(max(1, len(services)))
-    for idx, svc in enumerate(services):
-        svc_key = str(svc.get("service") or "unknown")
-        svc_label = translate(f"services.{svc_key}", locale=locale)
-        status_val = str(svc.get("status") or "unavailable")
-        is_stale = bool(svc.get("stale"))
-        last_ok = svc.get("last_successful_at")
-        last_failure = svc.get("last_failure")
-
-        detail_parts: list[str] = []
-        if is_stale:
-            if last_ok:
-                detail_parts.append(
-                    translate("status.stale_notice", locale=locale, timestamp=last_ok)
-                )
-            else:
-                detail_parts.append(translate("status.never_healthy", locale=locale))
-        if last_failure:
-            detail_parts.append(
-                f"{translate('overview.last_failure', locale=locale)}: {last_failure}"
-            )
-
-        with cols[idx]:
-            render_status_card(
-                status_value=status_val,
-                service_name=svc_label,
-                watermark_iso=last_ok,
-                detail=" · ".join(detail_parts),
-                locale=locale,
-            )
-            st.caption(
-                f"{translate('overview.version', locale=locale)}: {svc.get('version', 'unknown')} | "
-                f"{translate('overview.git_sha', locale=locale)}: {svc.get('git_sha', 'unknown')}"
-            )
-            st.caption(
-                f"{translate('overview.last_sync', locale=locale)}: "
-                f"{svc.get('last_successful_sync_at') or translate('common.none', locale=locale)}"
-            )
-            metrics = svc.get("metrics") or {}
-            if metrics:
-                st.markdown(f"**{translate('overview.metrics', locale=locale)}**")
-                for mk, mv in metrics.items():
-                    formatted_val = (
-                        format_number_locale(mv, locale=locale)
-                        if isinstance(mv, (int, float)) and not isinstance(mv, bool)
-                        else str(mv)
-                    )
-                    st.text(f"{mk}: {formatted_val}")
-            else:
-                st.caption(translate("overview.no_metrics", locale=locale))
-
-            diag_url = svc.get("diagnostics_url")
-            if diag_url:
-                st.link_button(
-                    translate("overview.open_diagnostics", locale=locale),
-                    str(diag_url),
-                )
+    status = str(overview.get("overall_status") or "unavailable")
+    if status not in {"healthy", "degraded", "unavailable"}:
+        status = "unavailable"
+    label = escape(translate(f"status.{status}", locale=locale))
+    checked = escape(_timestamp(overview.get("checked_at"), locale=locale))
+    st.html(
+        '<dl class="admin-health-summary">'
+        f'<div><dt>{escape(translate("overview.overall_label", locale=locale))}</dt>'
+        f'<dd><span class="platform-state platform-state-{status}">{label}</span></dd></div>'
+        f'<div><dt>{escape(translate("overview.checked_at", locale=locale))}</dt><dd>{checked}</dd></div>'
+        '</dl>'
+    )
+    for service in overview.get("services") or []:
+        _render_service(service, locale=locale)

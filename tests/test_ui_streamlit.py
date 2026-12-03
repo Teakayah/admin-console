@@ -56,7 +56,7 @@ def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, mon
         _click_button(at, "platform_persona_mock-admin")
         at.run()
         assert not at.exception
-        assert "Platform health overview" in [s.value for s in at.subheader]
+        assert "Platform health overview" in [s.value for s in at.title]
 
         # Switch theme to Dark and locale to FR
         _click_button(at, "platform_theme_dark")
@@ -75,11 +75,11 @@ def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, mon
         _click_button(at, "overview_refresh_btn")
         at.run()
         assert not at.exception
-        rendered_md = "\n".join(m.value for m in at.markdown)
-        assert "Data Portal" in rendered_md
-        assert "Data Dictionary API" in rendered_md
-        assert "Unavailable" in rendered_md
-        assert "Healthy" in rendered_md
+        rendered_html = "\n".join(element.proto.body for element in at.get("html"))
+        assert "Data Portal" in rendered_html
+        assert "Data Dictionary API" in rendered_html
+        assert "Unavailable" in rendered_html
+        assert "Healthy" in rendered_html
     finally:
         clear_http_overrides()
         reset_store()
@@ -99,7 +99,7 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
         # 1. Operations panel -> Trigger Power BI Sync -> Confirm modal -> Dispatched
         _click_button(at, "platform_nav_operations")
         at.run()
-        assert "Service operations" in [s.value for s in at.subheader]
+        assert "Service operations" in [s.value for s in at.title]
         _click_button(at, "ops_pbi_sync_btn")
         at.run()
         _click_button(at, "ops_confirm_ok")
@@ -119,7 +119,10 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
         # 2. Branding Studio panel
         _click_button(at, "platform_nav_branding")
         at.run()
-        assert "Company Branding Studio" in [s.value for s in at.subheader]
+        assert "Company Branding Studio" in [s.value for s in at.title]
+        samples = [node.proto.body for node in at.get("html") if 'class="admin-brand-sample"' in node.proto.body]
+        assert len(samples) == 2
+        assert all("platform-default-logo" in sample for sample in samples)
         _click_button(at, "brand_preview_btn")
         at.run()
         assert any("WCAG 2.1 AA contrast checks passed" in s.value for s in at.success)
@@ -127,7 +130,7 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
         # 3. Access & API Governance panel -> Approve request
         _click_button(at, "platform_nav_governance")
         at.run()
-        assert "Access & API Governance" in [s.value for s in at.subheader]
+        assert "Access & API Governance" in [s.value for s in at.title]
         _click_button(at, "gov_approve_req-1")
         at.run()
         _click_button(at, "gov_confirm_ok")
@@ -137,7 +140,7 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
         # 4. Unified Audit Trail panel
         _click_button(at, "platform_nav_audit")
         at.run()
-        assert "Unified Audit Trail" in [s.value for s in at.subheader]
+        assert "Unified Audit Trail" in [s.value for s in at.title]
         assert len(at.dataframe) == 1
     finally:
         clear_http_overrides()

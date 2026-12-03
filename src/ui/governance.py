@@ -27,7 +27,6 @@ def render_governance_panel(
     locale: str = "en",
 ) -> None:
     """Render Access & API Governance panel."""
-    st.subheader(translate("governance.title", locale=locale))
     st.caption(translate("governance.subtitle", locale=locale))
 
     feedback = st.session_state.pop("gov_feedback", None)
@@ -39,7 +38,7 @@ def render_governance_panel(
             st.error(msg)
 
     # Developer onboarding section (available to operations_viewer+)
-    st.markdown(f"#### {translate('governance.onboarding_title', locale=locale)}")
+    st.header(translate("governance.onboarding_title", locale=locale), anchor=False)
     ob_resp = client.request("GET", "/api/v1/console/table-api/onboarding", params={"env": env_name})
     if ob_resp.status_code == 200:
         ob = ob_resp.json()
@@ -102,7 +101,7 @@ def render_governance_panel(
             st.rerun()
 
     st.divider()
-    st.markdown(f"#### {translate('governance.requests_title', locale=locale)}")
+    st.header(translate("governance.requests_title", locale=locale), anchor=False)
     req_resp = client.request("GET", "/api/v1/console/access-requests", params={"env": env_name})
     if req_resp.status_code == 200:
         requests_list = req_resp.json()
@@ -143,7 +142,7 @@ def render_governance_panel(
                             st.rerun()
 
     st.divider()
-    st.markdown(f"#### {translate('governance.datasets_title', locale=locale)}")
+    st.header(translate("governance.datasets_title", locale=locale), anchor=False)
     ds_resp = client.request("GET", "/api/v1/console/table-api/datasets", params={"env": env_name})
     if ds_resp.status_code == 200:
         datasets = ds_resp.json()
@@ -189,7 +188,7 @@ def render_governance_panel(
         st.rerun()
 
     st.divider()
-    st.markdown(f"#### {translate('governance.workloads_title', locale=locale)}")
+    st.header(translate("governance.workloads_title", locale=locale), anchor=False)
     wl_resp = client.request("GET", "/api/v1/console/table-api/workloads", params={"env": env_name})
     if wl_resp.status_code == 200:
         workloads = wl_resp.json()
@@ -236,7 +235,7 @@ def render_governance_panel(
         st.rerun()
 
     st.divider()
-    st.markdown(f"#### {translate('governance.quotas_title', locale=locale)}")
+    st.header(translate("governance.quotas_title", locale=locale), anchor=False)
     q_resp = client.request("GET", "/api/v1/console/table-api/quotas", params={"env": env_name})
     quotas: dict[str, Any] = q_resp.json() if q_resp.status_code == 200 else {}
     qc1, qc2, qc3, qc4 = st.columns(4)

@@ -13,7 +13,6 @@ def render_audit_panel(
     locale: str = "en",
 ) -> None:
     """Render Unified Audit Trail search across Admin Console and all 3 downstream services."""
-    st.subheader(translate("audit.title", locale=locale))
     st.caption(translate("audit.subtitle", locale=locale))
 
     f1, f2, f3, f4, f5 = st.columns(5)

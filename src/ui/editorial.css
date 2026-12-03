@@ -1,0 +1,63 @@
+.stApp .st-key-admin_context {
+  padding: .65rem .75rem;
+  border-block: 1px solid var(--ink-20);
+  background: var(--paper-deep);
+}
+
+.admin-health-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: .3rem 0 .45rem;
+  border: 1px solid var(--ink-20);
+  border-top: 2px solid var(--ink);
+  background: var(--paper-deep);
+}
+
+.admin-health-summary > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+  padding: .9rem 1rem;
+}
+.admin-health-summary > div + div { border-left: 1px solid var(--ink-20); }
+.admin-health-summary dt { font: 500 1.2rem/1.2 var(--font-display); }
+.admin-health-summary dd { margin: 0; font: .8rem/1.4 var(--font-mono); }
+
+.stApp [class*="st-key-admin_service_"] {
+  border: 1px solid var(--ink-20);
+  border-radius: var(--editorial-radius);
+  padding: clamp(.9rem, 1.3vw, 1.3rem);
+}
+.stApp [class*="st-key-admin_service_"] [data-testid="stVerticalBlock"] { gap: .65rem; }
+.stApp [class*="st-key-admin_operation_"] {
+  background: var(--paper-deep);
+  border-top: 2px solid var(--ink-20);
+  padding: 1rem;
+}
+.admin-service-details {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  gap: .75rem;
+  margin: 0;
+}
+.admin-service-details dt { color: var(--ink-60); font: 650 .74rem/1.35 var(--font-sans); }
+.admin-service-details dd { margin: .2rem 0 0; font: .77rem/1.55 var(--font-mono); overflow-wrap: anywhere; }
+
+.admin-brand-sample {
+  padding: .9rem 1rem;
+  min-height: 94px;
+  border: 1px solid var(--ink-20);
+  border-top: 3px solid var(--sample-accent);
+  color: var(--sample-ink);
+  background: var(--sample-paper);
+}
+.admin-brand-sample p { margin: 0 0 .55rem; font: 650 .76rem/1.3 var(--font-sans); }
+.admin-brand-sample .platform-brand strong { font: 500 1.2rem/1.15 var(--font-display); overflow-wrap: anywhere; }
+.admin-brand-sample .platform-brand { min-height: 34px; }
+
+@media (max-width: 640px) {
+  .admin-health-summary { grid-template-columns: minmax(0, 1fr); }
+  .admin-health-summary > div + div { border-top: 1px solid var(--ink-20); border-left: 0; }
+}
