@@ -9,7 +9,12 @@ Uses ``httpx.ASGITransport`` and isolated temp databases (no TCP port binding re
 from __future__ import annotations
 
 import importlib
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -631,7 +636,46 @@ def test_cross_app_scenario_6_viewer_denied_and_wrong_env_409(full_platform) -> 
         assert r_down_409.status_code == 409, f"Expected 409 from downstream on {svc_path}, got {r_down_409.status_code}: {r_down_409.text}"
 
 
-def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(params=["memory", "redis"])
+def cross_app_redis(request):
+    """Use one backend for every application, as in the joint deployment."""
+    if request.param == "memory":
+        yield InMemoryRedisClient()
+        return
+
+    from platform_core.redis_client import LiveRedisClient, RedisError
+
+    binary = os.environ.get("REDIS_SERVER_BIN") or shutil.which("redis-server")
+    if binary is None:
+        pytest.skip("Install redis-server to run the shared Redis deployment test.")
+    with tempfile.TemporaryDirectory(prefix="phase47-redis-", dir="/tmp") as directory:
+        socket = Path(directory) / "redis.sock"
+        with subprocess.Popen(
+            [binary, "--port", "0", "--unixsocket", str(socket), "--unixsocketperm", "700", "--dir", directory],
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        ) as process:
+            redis = LiveRedisClient(f"unix://{socket}")
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and process.poll() is None:
+                    try:
+                        if redis.ping():
+                            break
+                    except RedisError:
+                        time.sleep(0.05)
+                else:
+                    pytest.fail("Disposable Redis server did not start.")
+                yield redis
+            finally:
+                redis.raw_client.close()
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=10)
+
+
+def test_cross_app_multi_replica_write_behind_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cross_app_redis,
+) -> None:
     """Verify full multi-replica write-behind round-trip across all 4 standardized apps.
 
     For each app: write on Replica 1 -> instant merged read on Replica 2 (Redis overlay + RO DuckDB) ->
@@ -644,7 +688,7 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
     if PLATFORM_CORE_SOURCE.is_dir():
         monkeypatch.syspath_prepend(str(PLATFORM_CORE_SOURCE))
 
-    from platform_core.admin import AUDIT_TABLE_NAME as PLATFORM_AUDIT_TABLE, AdminAuditStore, AuditEvent
+    from platform_core.admin import AUDIT_TABLE_NAME as PLATFORM_AUDIT_TABLE, AdminAuditStore
     from platform_core.db import ReadOnlyDuckDBManager, build_snapshot_db
     from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore
     from platform_core.preferences import THEME_PREFERENCES_TABLE, ThemePreferenceStore
@@ -661,7 +705,7 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
     # 1. Admin Console: Replica 1 ASGI write -> Replica 2 merged read ->
     #    PlatformSyncWorker drain + XACK -> RO DuckDB rebuild + prune -> fresh pod
     # ------------------------------------------------------------------
-    ac_redis = InMemoryRedisClient()
+    ac_redis = cross_app_redis
     ac_snap = tmp_path / "ac_ro.duckdb"
     ac_sink = InMemoryWarehouseSink()
     build_snapshot_db(
@@ -727,9 +771,9 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
         assert ac_drain.acked == 2
         assert ac_drain.dlq == 0
         # PEL is empty after XACK
-        assert ac_redis.xreadgroup(
+        assert not any(entries for _, entries in ac_redis.xreadgroup(
             "admin-console-sync-workers", "ac-worker-mr", {ac_store_1.outbox.stream_name: "0"}, count=10
-        ) == []
+        ))
         assert len(ac_sink.fetch_table_rows(AUDIT_TABLE_NAME)) == 1
         assert len(ac_sink.fetch_table_rows(THEME_PREFERENCES_TABLE)) == 1
 
@@ -765,7 +809,7 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
     table_mods = _import_isolated_repo(TABLE_API_REPO, "src.main")
     table_cfg_mod = table_mods["src.config"]
     table_store_mod = table_mods["src.store"]
-    table_redis = InMemoryRedisClient()
+    table_redis = cross_app_redis
     table_snap = tmp_path / "table_mr.duckdb"
     table_sink = InMemoryWarehouseSink()
     table_settings = table_cfg_mod.Settings(
@@ -826,9 +870,9 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
             t_drain = table_worker.drain_once(count=100)
             assert t_drain.acked >= 1
             assert t_drain.dlq == 0
-            assert table_redis.xreadgroup(
+            assert not any(entries for _, entries in table_redis.xreadgroup(
                 "platform-sync-workers", "tda-worker-mr", {table_store_1.outbox.stream_name: "0"}, count=10
-            ) == []
+            ))
             t_rebuild = table_worker.rebuild_ro_snapshot(
                 table_snap, table_store_mod.DURABLE_TABLES, duckdb_manager=table_store_1.db_manager
             )
@@ -864,17 +908,24 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
     portal_mods = _import_isolated_repo(PORTAL_REPO, "src.main")
     portal_db_mod = portal_mods["src.db"]
     portal_db_mod.reset_connections()
+    monkeypatch.setattr(portal_db_mod, "get_redis_client", lambda *_args, **_kwargs: cross_app_redis)
     saved_src = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "src" or k.startswith("src.")}
     sys.modules.update(portal_mods)
     try:
         portal_rt = portal_db_mod.get_runtime(str(portal_snap))
+        if portal_rt.sync_worker is None:
+            assert not portal_snap.exists()
+            portal_db_mod.drain_and_rebuild_snapshot()
     finally:
         for k in [n for n in list(sys.modules) if n == "src" or n.startswith("src.")]:
             sys.modules.pop(k, None)
         sys.modules.update(saved_src)
     portal_app = portal_mods["src.main"].app
     portal_rep2_ro = ReadOnlyDuckDBManager(portal_snap)
-    portal_rep2_outbox = WriteBehindStore(portal_rt.redis, overlay_prefix="portal_overlay")
+    portal_rep2_outbox = WriteBehindStore(
+        portal_rt.redis, stream_name=portal_rt.outbox.stream_name,
+        overlay_prefix="portal:overlay", epoch_key="portal:cache_epoch",
+    )
     try:
         with TestClient(portal_app) as p1:
             req_resp = p1.post(
@@ -900,9 +951,9 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
             p_drain = portal_rt.sync_worker.drain_once(count=500)
             assert p_drain.acked >= 1
             assert p_drain.dlq == 0
-            assert portal_rt.redis.xreadgroup(
-                "platform-sync-workers", "portal-sync-worker-1", {portal_rt.outbox.stream_name: "0"}, count=10
-            ) == []
+            assert not any(entries for _, entries in portal_rt.redis.xreadgroup(
+                "portal-sync-workers", "portal-sync-worker-1", {portal_rt.outbox.stream_name: "0"}, count=10
+            ))
             if isinstance(portal_rt.sink, InMemoryWarehouseSink):
                 for tbl in portal_db_mod.DEMO_UC_TABLES:
                     portal_rt.sink.tables.setdefault(tbl, {})
@@ -955,9 +1006,9 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
     monkeypatch.setattr(dict_admin_mod, "_get_user_data_reader", lambda: None)
     monkeypatch.setattr(dict_admin_mod, "_get_user_data_writer", lambda: None)
 
-    dict_redis = InMemoryRedisClient()
+    dict_redis = cross_app_redis
     dict_snap = tmp_path / "dict_mr.duckdb"
-    dict_tables = (*dict_wb_mod.DURABLE_TABLES, PLATFORM_AUDIT_TABLE)
+    dict_tables = dict_wb_mod.DURABLE_TABLES
     build_snapshot_db(
         dict_snap,
         {tbl: [] for tbl in dict_tables},
@@ -972,6 +1023,7 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
         redis_client=dict_redis,
         sink=dict_sink,
         outbox=dict_rt_1.outbox,
+        stream_name=dict_rt_1.outbox.stream_name,
         group_name="dd-sync-workers",
         consumer_name="dd-worker-mr",
     )
@@ -1013,9 +1065,9 @@ def test_cross_app_multi_replica_write_behind_roundtrip(tmp_path: Path, monkeypa
         d_drain = dict_worker.drain_once(count=50)
         assert d_drain.acked == 2
         assert d_drain.dlq == 0
-        assert dict_redis.xreadgroup(
+        assert not any(entries for _, entries in dict_redis.xreadgroup(
             "dd-sync-workers", "dd-worker-mr", {dict_rt_1.outbox.stream_name: "0"}, count=10
-        ) == []
+        ))
         d_rebuild = dict_worker.rebuild_ro_snapshot(dict_snap, dict_tables, duckdb_manager=dict_rt_1.snapshot)
         assert d_rebuild.generation >= 1
         assert dict_redis.hgetall(dict_rt_1.outbox.overlay_key("table_metadata_overrides")) == {}

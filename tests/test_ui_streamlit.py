@@ -174,7 +174,6 @@ def test_streamlit_sanitized_errors_and_dynamic_default_environment(tmp_path, mo
     try:
         import app as streamlit_app
         from src.ui.client import ConsoleBackendClient
-        from src.ui.overview import render_overview_panel
 
         # 1. Dynamic default environment honors ENVIRONMENT / registry
         monkeypatch.setenv("ENVIRONMENT", "staging")
