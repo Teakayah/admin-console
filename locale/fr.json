@@ -67,7 +67,11 @@
     "last_failure": "Dernière erreur",
     "metrics": "Métriques",
     "no_metrics": "Aucune métrique télémétrique signalée.",
-    "open_diagnostics": "Ouvrir les diagnostics",
+    "readiness": "Disponibilité",
+    "readiness_ready": "Prêt",
+    "readiness_not_ready": "Non prêt",
+    "readiness_storage": "Stockage",
+    "storage_reachable": "Accessible",
     "load_error": "Impossible de charger la vue d'ensemble."
   },
   "api_monitor": {

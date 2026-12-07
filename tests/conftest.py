@@ -141,6 +141,27 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
     dict_app = FastAPI()
     table_app = FastAPI()
 
+    @portal_app.get("/health/ready")
+    async def portal_ready():
+        return {"status": "ready"}
+
+    @dict_app.get("/health/ready")
+    async def dictionary_ready():
+        if state.dictionary_fail:
+            raise httpx.ConnectTimeout("Dictionary API readiness timed out")
+        return {"status": "ok"}
+
+    @table_app.get("/health/ready")
+    async def table_ready(response: Response, authorization: str | None = Header(default=None)):
+        assert authorization is None
+        if state.table_api_fail:
+            response.status_code = 503
+        return {
+            "status": "unavailable" if state.table_api_fail else "ready",
+            "store_ok": not state.table_api_fail,
+            "internal_detail": "private downstream details",
+        }
+
     @portal_app.get("/api/v1/admin/status")
     async def portal_status():
         state.call_counts["portal_status"] = state.call_counts.get("portal_status", 0) + 1

@@ -22,6 +22,7 @@ from src.models import (
     AuditEvent,
     AuditQueryResponse,
     OverviewResponse,
+    ReadinessDiagnostic,
     ServiceStatusPanel,
     ServiceStatusValue,
 )
@@ -67,6 +68,28 @@ def _resolve_diag_url(
     return f"{base}{suffix}"
 
 
+async def _fetch_readiness(client: httpx.AsyncClient, *, correlation_id: str) -> ReadinessDiagnostic:
+    response = await client.get(
+        "/health/ready", headers={"X-Correlation-ID": correlation_id}, follow_redirects=False,
+    )
+    result = ReadinessDiagnostic(http_status=response.status_code)
+    if response.status_code == 503:
+        result.status = "not_ready"
+    if response.status_code not in (200, 503):
+        return result
+    try:
+        payload = response.json()
+    except ValueError:
+        return result
+    if not isinstance(payload, dict):
+        return result
+    if response.status_code == 200 and payload.get("status") in ("ready", "ok"):
+        result.status = "ready"
+    if isinstance(payload.get("store_ok"), bool):
+        result.store_ok = payload["store_ok"]
+    return result
+
+
 async def _fetch_single_status(
     *,
     env_cfg: EnvironmentConfig,
@@ -88,14 +111,26 @@ async def _fetch_single_status(
         headers["Authorization"] = f"Bearer {token}"
 
     probe_latency_ms = None
+    readiness = ReadinessDiagnostic()
     try:
         async with get_async_client(base_url=base_url, timeout=timeout) as client:
-            started = perf_counter()
             params = {"trend_minutes": trend_minutes} if trend_minutes else {}
             if notification_since is not None:
                 params["include_notifications"] = "true"
-            resp = await client.get("/api/v1/admin/status", headers=headers, params=params)
-            probe_latency_ms = round((perf_counter() - started) * 1000)
+
+            async def get_status() -> tuple[httpx.Response, int]:
+                started = perf_counter()
+                response = await client.get("/api/v1/admin/status", headers=headers, params=params)
+                return response, round((perf_counter() - started) * 1000)
+
+            status_result, readiness_result = await asyncio.gather(
+                get_status(), _fetch_readiness(client, correlation_id=correlation_id), return_exceptions=True,
+            )
+            if isinstance(readiness_result, ReadinessDiagnostic):
+                readiness = readiness_result
+            if isinstance(status_result, BaseException):
+                raise status_result
+            resp, probe_latency_ms = status_result
 
         if resp.status_code >= 500:
             raise httpx.HTTPStatusError(
@@ -134,6 +169,7 @@ async def _fetch_single_status(
                 stale=True,
                 metrics={},
                 diagnostics_url=diag_url,
+                readiness=readiness,
                 http_status=resp.status_code,
                 probe_latency_ms=probe_latency_ms,
             )
@@ -182,6 +218,7 @@ async def _fetch_single_status(
             stale=not is_healthy,
             metrics=metrics,
             diagnostics_url=diag_url,
+            readiness=readiness,
             http_status=resp.status_code,
             probe_latency_ms=probe_latency_ms,
         )
@@ -223,6 +260,7 @@ async def _fetch_single_status(
             stale=True,
             metrics=prior.get("metrics", {}) if prior else {},
             diagnostics_url=diag_url,
+            readiness=readiness,
             http_status=http_code,
             probe_latency_ms=probe_latency_ms,
         )

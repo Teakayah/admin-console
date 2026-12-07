@@ -34,6 +34,25 @@ def render_status_details(rows: list[tuple[str, str]], css_class: str) -> None:
     st.html(f'<dl class="{css_class}">{content}</dl>')
 
 
+def readiness_rows(service: dict[str, Any], *, locale: str) -> list[tuple[str, str]]:
+    readiness = service.get("readiness") or {}
+    status = readiness.get("status")
+    label_key = {
+        "ready": "overview.readiness_ready",
+        "not_ready": "overview.readiness_not_ready",
+    }.get(status, "status.unavailable")
+    value = translate(label_key, locale=locale)
+    if (http_status := readiness.get("http_status")) is not None:
+        value = f"{value} · HTTP {http_status}"
+    rows = [(translate("overview.readiness", locale=locale), value)]
+    if (store_ok := readiness.get("store_ok")) is not None:
+        rows.append((
+            translate("overview.readiness_storage", locale=locale),
+            translate("overview.storage_reachable" if store_ok else "status.unavailable", locale=locale),
+        ))
+    return rows
+
+
 def _render_service(service: dict[str, Any], *, locale: str) -> None:
     service_key = str(service.get("service") or "unknown")
     service_name = translate(f"services.{service_key}", locale=locale)
@@ -56,6 +75,7 @@ def _render_service(service: dict[str, Any], *, locale: str) -> None:
                 (translate("overview.last_sync", locale=locale), format_status_timestamp(service.get("last_successful_sync_at"), locale=locale)),
                 (translate("overview.version", locale=locale), str(service.get("version") or translate("common.none", locale=locale))),
                 (translate("overview.git_sha", locale=locale), str(service.get("git_sha") or translate("common.none", locale=locale))),
+                *readiness_rows(service, locale=locale),
             ]
             if failure:
                 rows.append((translate("overview.last_failure", locale=locale), str(failure)))
@@ -77,8 +97,6 @@ def _render_service(service: dict[str, Any], *, locale: str) -> None:
                         ],
                         "admin-service-details",
                     )
-            if diagnostics_url := service.get("diagnostics_url"):
-                st.link_button(translate("overview.open_diagnostics", locale=locale), str(diagnostics_url))
 
 
 def render_overview_panel(

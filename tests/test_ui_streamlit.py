@@ -57,6 +57,10 @@ def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, mon
         at.run()
         assert not at.exception
         assert "Platform health overview" in [s.value for s in at.title]
+        details = [el.proto.body for el in at.get("html") if 'class="admin-service-details"' in el.proto.body]
+        assert len([html for html in details if "<dt>Readiness</dt><dd>Ready · HTTP 200</dd>" in html]) == 3
+        assert any("<dt>Storage</dt><dd>Reachable</dd>" in html for html in details)
+        assert all(el.proto.label != "Open diagnostics" for el in at.get("link_button"))
 
         # Switch theme to Dark and locale to FR
         _click_button(at, "platform_theme_dark")
@@ -67,6 +71,7 @@ def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, mon
         at.run()
         assert not at.exception
         assert "Vue d'ensemble" in [b.label for b in at.button]
+        assert any("<dt>Disponibilité</dt><dd>Prêt · HTTP 200</dd>" in el.proto.body for el in at.get("html"))
 
         # Switch back to EN and simulate partial outage on Dictionary API
         _click_button(at, "platform_lang_en")
@@ -99,6 +104,8 @@ def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypa
         assert at.toggle(key="api_monitor_auto_refresh").value is False
         assert len(at.session_state["api_monitor_checks"]["development"]) == 1
         assert 'class="platform-kpi-strip"' in html
+        assert "<dt>Readiness</dt><dd>Ready · HTTP 200</dd>" in html
+        assert all(el.proto.label != "Open diagnostics" for el in at.get("link_button"))
         assert '<div class="platform-eyebrow">Queued exports</div><div class="platform-kpi-value">2</div>' in html
         assert "Oldest waiting · 92 s" in html
         assert '<div class="platform-eyebrow">Failed exports in the last hour</div><div class="platform-kpi-value">4</div>' in html
@@ -132,6 +139,7 @@ def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypa
         html = "\n".join(el.proto.body for el in at.get("html"))
         assert 'class="platform-kpi-strip"' not in html
         assert "Current activity is unavailable" in html
+        assert "<dt>Readiness</dt><dd>Not ready · HTTP 503</dd>" in html
     finally:
         clear_http_overrides()
         reset_store()

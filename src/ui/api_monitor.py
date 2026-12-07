@@ -14,7 +14,7 @@ from platform_ui.icons import material_icon
 from platform_ui.notifications import render_browser_notifications
 
 from src.ui.client import ConsoleBackendClient, translate
-from src.ui.overview import format_status_timestamp, render_status_details
+from src.ui.overview import format_status_timestamp, readiness_rows, render_status_details
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +67,10 @@ def _render_service_health(panel: dict[str, Any], *, locale: str) -> None:
                     (translate("overview.checked_at", locale=locale), format_status_timestamp(panel["checked_at"], locale=locale)),
                     (_label("probe_latency", locale), _probe_time(panel.get("probe_latency_ms"), locale=locale)),
                     (_label("http_status", locale), _number(panel.get("http_status"), locale=locale)),
+                    *readiness_rows(panel, locale=locale),
                 ],
                 "admin-service-details",
             )
-        if diagnostics_url := panel.get("diagnostics_url"):
-            st.link_button(translate("overview.open_diagnostics", locale=locale), diagnostics_url, icon=material_icon("activity"))
 
 
 def _render_traffic(metrics: dict[str, Any], *, locale: str) -> None:

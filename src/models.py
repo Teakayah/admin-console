@@ -66,6 +66,14 @@ class EnvironmentSummary(BaseModel):
     diagnostics_links: dict[str, str] = Field(default_factory=dict)
 
 
+class ReadinessDiagnostic(BaseModel):
+    """Allowlisted result of a service's readiness probe."""
+
+    status: Literal["ready", "not_ready", "unavailable"] = "unavailable"
+    http_status: int | None = None
+    store_ok: bool | None = None
+
+
 class ServiceStatusPanel(BaseModel):
     """Normalized health panel for one downstream service."""
 
@@ -81,6 +89,7 @@ class ServiceStatusPanel(BaseModel):
     stale: bool = False
     metrics: dict[str, Any] = Field(default_factory=dict)
     diagnostics_url: Optional[str] = None
+    readiness: ReadinessDiagnostic = Field(default_factory=ReadinessDiagnostic)
     http_status: Optional[int] = None
     probe_latency_ms: int | None = None
 

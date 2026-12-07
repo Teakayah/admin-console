@@ -67,7 +67,11 @@
     "last_failure": "Last failure",
     "metrics": "Metrics",
     "no_metrics": "No telemetry metrics reported.",
-    "open_diagnostics": "Open diagnostics",
+    "readiness": "Readiness",
+    "readiness_ready": "Ready",
+    "readiness_not_ready": "Not ready",
+    "readiness_storage": "Storage",
+    "storage_reachable": "Reachable",
     "load_error": "Could not load environment overview."
   },
   "api_monitor": {

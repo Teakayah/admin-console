@@ -58,6 +58,10 @@ def test_environments_list_and_healthy_overview(console_env):
         assert panel["stale"] is False
         assert panel["last_successful_at"] is not None
         assert panel["diagnostics_url"].endswith("/health/ready")
+        assert panel["readiness"]["status"] == "ready"
+        assert panel["readiness"]["http_status"] == 200
+    table = next(panel for panel in body["services"] if panel["service"] == "table_data_api")
+    assert table["readiness"] == {"status": "ready", "http_status": 200, "store_ok": True}
 
 
 def test_partial_outage_isolates_failed_panels_and_preserves_stale_timestamp(console_env):
@@ -84,6 +88,8 @@ def test_partial_outage_isolates_failed_panels_and_preserves_stale_timestamp(con
     # Portal remains healthy
     assert panels["portal"]["status"] == "healthy"
     assert panels["portal"]["stale"] is False
+    assert panels["dictionary_api"]["readiness"]["status"] == "unavailable"
+    assert panels["table_data_api"]["readiness"] == {"status": "not_ready", "http_status": 503, "store_ok": False}
 
     # Only failed services become unavailable + stale, preserving last_successful_at & diagnostics link
     for failed_key, expected_ts in [
