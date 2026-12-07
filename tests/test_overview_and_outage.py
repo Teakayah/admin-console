@@ -1,9 +1,42 @@
 """Overview fan-out, partial outage resilience, stale timestamps, and unified audit tests."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def test_notification_follow_is_scoped_and_delivers_only_events_after_follow(console_env):
+    client, sim = console_env
+    route = "/api/v1/console/table-api/follow?env=development"
+    status = "/api/v1/console/table-api/status?env=development"
+    viewer = _auth("mock-ops-viewer")
+    other = _auth("mock-service-operator")
+
+    assert client.put(route, json={"following": True}).status_code == 401
+    assert client.put(route.replace("development", "missing"), headers=viewer, json={"following": True}).status_code == 404
+    before = datetime.now(timezone.utc) - timedelta(seconds=1)
+    following = client.put(route, headers=viewer, json={"following": True})
+    assert following.status_code == 200 and following.json()["following"] is True
+    assert client.get(route.replace("development", "production"), headers=viewer).json()["following"] is False
+    assert client.get(route, headers=other).json()["following"] is False
+    now = datetime.now(timezone.utc)
+    sim.table_api_notifications = [
+        {"id": letter * 64, "state": "firing", "code": "sync_stale", "occurred_at": moment.isoformat(),
+         "internal_detail": "sensitive"}
+        for letter, moment in (("a", before), ("b", now))
+    ]
+    data = client.get(status, headers=viewer).json()["metrics"]["notification_events"]
+    assert data == [{"id": "b" * 64, "state": "firing", "code": "sync_stale", "occurred_at": now.isoformat()}]
+    assert "notification_events" not in client.get(status, headers=other).json()["metrics"]
+    assert client.put(route, headers=viewer, json={"following": False}).json()["following"] is False
+    assert "notification_events" not in client.get(status, headers=viewer).json()["metrics"]
+
+    session = client.post("/api/v1/auth/mock-login", json={"persona": "mock-ops-viewer"})
+    csrf = session.json()["csrf_token"]
+    assert client.put(route, json={"following": True}).status_code == 403
+    assert client.put(route, json={"following": True}, headers={"X-CSRF-Token": csrf}).status_code == 200
 
 
 def test_environments_list_and_healthy_overview(console_env):
@@ -63,6 +96,32 @@ def test_partial_outage_isolates_failed_panels_and_preserves_stale_timestamp(con
         assert p["last_successful_at"] == expected_ts
         assert p["last_failure"]
         assert p["diagnostics_url"].endswith("/health/ready")
+
+
+def test_table_api_status_is_scoped_and_preserves_last_healthy_check(console_env):
+    client, sim = console_env
+    route = "/api/v1/console/table-api/status"
+    viewer = _auth("mock-ops-viewer")
+    assert client.get(route).status_code == 401
+    assert client.get(route, params={"env": "missing"}, headers=viewer).status_code == 404
+    assert not sim.call_counts
+
+    first = client.get(route, headers=viewer)
+    assert first.status_code == 200
+    panel = first.json()
+    assert panel["service"] == "table_data_api"
+    assert panel["status"] == "healthy"
+    assert panel["http_status"] == 200
+    assert panel["probe_latency_ms"] >= 0
+    assert panel["metrics"]["queued_exports"] == 2
+
+    sim.table_api_fail = True
+    second = client.get(route, headers=viewer)
+    assert second.status_code == 200
+    assert second.json()["stale"] is True
+    assert second.json()["http_status"] == 503
+    assert second.json()["last_successful_at"] == panel["last_successful_at"]
+    assert sim.call_counts == {"table_api_status": 2}
 
 
 def test_unified_audit_aggregation_and_partial_outage_tolerance(console_env):

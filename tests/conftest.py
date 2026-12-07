@@ -24,6 +24,7 @@ class DownstreamSimState:
     portal_fail: bool = False
     dictionary_fail: bool = False
     table_api_fail: bool = False
+    table_api_notifications: list[dict[str, Any]] = field(default_factory=list)
     call_counts: dict[str, int] = field(default_factory=dict)
     idempotency_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     audit_events: dict[str, list[dict[str, Any]]] = field(
@@ -142,6 +143,7 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
 
     @portal_app.get("/api/v1/admin/status")
     async def portal_status():
+        state.call_counts["portal_status"] = state.call_counts.get("portal_status", 0) + 1
         if state.portal_fail:
             raise HTTPException(status_code=503, detail="Portal unavailable")
         return {
@@ -322,6 +324,7 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
 
     @dict_app.get("/api/v1/admin/status")
     async def dict_status():
+        state.call_counts["dictionary_status"] = state.call_counts.get("dictionary_status", 0) + 1
         if state.dictionary_fail:
             raise httpx.ConnectTimeout("Dictionary API timed out")
         return {
@@ -412,9 +415,19 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
     # ---- Table Data API ----
 
     @table_app.get("/api/v1/admin/status")
-    async def table_status():
+    async def table_status(trend_minutes: int | None = None, include_notifications: bool = False):
+        state.call_counts["table_api_status"] = state.call_counts.get("table_api_status", 0) + 1
         if state.table_api_fail:
             raise HTTPException(status_code=503, detail="Table Data API warehouse offline")
+        trend = {}
+        if trend_minutes:
+            state.call_counts[f"table_api_trend_{trend_minutes}"] = state.call_counts.get(f"table_api_trend_{trend_minutes}", 0) + 1
+            points = [
+                {"minute": f"2026-12-01T18:{minute}:00Z", "requests": count, "error_rate": rate,
+                 "server_errors": errors, "p95_ms": p95, "p95_overflow": False}
+                for minute, count, errors, rate, p95 in [(57, 12, 2, 16.67, 250), (58, 11, 1, 9.09, 100), (59, 17, 3, 17.65, 500)]
+            ]
+            trend = {"request_trend": {"window_minutes": trend_minutes, "series": {"": points, "POST /api/v1/exports": points}}}
         return {
             "service": "table-data-api",
             "environment": state.environment,
@@ -424,7 +437,43 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
             "checked_at": "2026-12-01T19:00:00Z",
             "last_successful_sync_at": "2026-12-01T18:59:00Z",
             "last_failure": None,
-            "metrics": {"active_exports": 1, "approved_datasets": len(state.datasets)},
+            "metrics": {
+                "active_executions": 1,
+                "queued_exports": 2,
+                "running_exports": 3,
+                "approved_datasets": len(state.datasets),
+                "oldest_queued_export_age_seconds": 92,
+                "failed_exports_last_hour": 4,
+                "request_window_minutes": 5,
+                **trend,
+                **({"notification_events": state.table_api_notifications} if include_notifications else {}),
+                "request_traffic": [{
+                    "method": "POST", "route": "/api/v1/exports", "requests": 23,
+                    "server_errors": 2, "throttled": 1, "p95_ms": 250,
+                }],
+                "recent_request_errors": [
+                    {"method": "POST", "route": "/api/v1/exports", "status": code,
+                     "correlation_id": cid, "checked_at": "2026-12-01T19:00:00Z"}
+                    for code, cid in [(429, "support-42"), (503, "support-503")]
+                ],
+                "alert_evaluation": {
+                    "active": ["export_queue_stalled", "server_errors_sustained"],
+                    "details": {
+                        "export_queue_stalled": {
+                            "since": "2026-12-01T18:55:00Z",
+                            "checks": [{"signal": "queued_export", "seconds": 320, "threshold_seconds": 300}],
+                        },
+                        "server_errors_sustained": {
+                            "since": "2026-12-01T18:58:00Z",
+                            "minimum_errors": 5,
+                            "minimum_error_rate": 10,
+                            "routes": {"POST /api/v1/exports": [
+                                {"errors": 5, "requests": 12}, {"errors": 6, "requests": 11},
+                            ]},
+                        },
+                    },
+                },
+            },
             "diagnostics_url": "/health/ready",
         }
 

@@ -15,7 +15,7 @@ from src.ui.client import ConsoleBackendClient, translate
 logger = logging.getLogger(__name__)
 
 
-def _timestamp(raw: Any, *, locale: str) -> str:
+def format_status_timestamp(raw: Any, *, locale: str) -> str:
     if not raw:
         return translate("common.none", locale=locale)
     try:
@@ -26,7 +26,7 @@ def _timestamp(raw: Any, *, locale: str) -> str:
     return f"{format_date_locale(date.isoformat(), locale=locale)} · {date:%H:%M:%S} UTC"
 
 
-def _details_list(rows: list[tuple[str, str]], css_class: str) -> None:
+def render_status_details(rows: list[tuple[str, str]], css_class: str) -> None:
     content = "".join(
         f"<div><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>"
         for label, value in rows
@@ -48,28 +48,28 @@ def _render_service(service: dict[str, Any], *, locale: str) -> None:
             render_status_card(
                 status_value=status,
                 service_name=service_name,
-                watermark_iso=_timestamp(last_healthy, locale=locale) if last_healthy else None,
+                watermark_iso=format_status_timestamp(last_healthy, locale=locale) if last_healthy else None,
                 locale=locale,
             )
         with details:
             rows = [
-                (translate("overview.last_sync", locale=locale), _timestamp(service.get("last_successful_sync_at"), locale=locale)),
+                (translate("overview.last_sync", locale=locale), format_status_timestamp(service.get("last_successful_sync_at"), locale=locale)),
                 (translate("overview.version", locale=locale), str(service.get("version") or translate("common.none", locale=locale))),
                 (translate("overview.git_sha", locale=locale), str(service.get("git_sha") or translate("common.none", locale=locale))),
             ]
             if failure:
                 rows.append((translate("overview.last_failure", locale=locale), str(failure)))
-            _details_list(rows, "admin-service-details")
+            render_status_details(rows, "admin-service-details")
             if stale:
                 if last_healthy:
-                    st.caption(translate("status.stale_notice", locale=locale, timestamp=_timestamp(last_healthy, locale=locale)))
+                    st.caption(translate("status.stale_notice", locale=locale, timestamp=format_status_timestamp(last_healthy, locale=locale)))
                 else:
                     st.caption(translate("status.never_healthy", locale=locale))
 
             metrics = service.get("metrics") or {}
             if metrics:
                 with st.expander(translate("overview.metrics", locale=locale)):
-                    _details_list(
+                    render_status_details(
                         [
                             (key, format_number_locale(value, locale=locale)
                              if isinstance(value, (int, float)) and not isinstance(value, bool) else str(value))
@@ -101,7 +101,7 @@ def render_overview_panel(
     if status not in {"healthy", "degraded", "unavailable"}:
         status = "unavailable"
     label = escape(translate(f"status.{status}", locale=locale))
-    checked = escape(_timestamp(overview.get("checked_at"), locale=locale))
+    checked = escape(format_status_timestamp(overview.get("checked_at"), locale=locale))
     st.html(
         '<dl class="admin-health-summary">'
         f'<div><dt>{escape(translate("overview.overall_label", locale=locale))}</dt>'

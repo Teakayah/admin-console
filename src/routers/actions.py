@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
+from platform_ui.tokens import MAX_LOGO_BYTES, validate_logo_bytes
 
 from src.auth import AuthenticatedUser, require_console_role
 from src.config import get_environment_config
@@ -334,6 +335,42 @@ async def reset_brand_profile(
         resource_label="portal:brand:default",
         correlation_id=cid,
         idempotency_key=idempotency_key,
+    )
+
+
+@router.post("/brand/logo", response_model=ActionDispatchResult)
+async def upload_brand_logo(
+    request: Request,
+    file: UploadFile = File(...),
+    alt_en: str = Form(...),
+    alt_fr: str = Form(...),
+    env: Optional[str] = Query(default=None),
+    x_target_environment: Optional[str] = Header(default=None),
+    idempotency_key: Optional[str] = Header(default=None),
+    user: AuthenticatedUser = Depends(require_console_role("brand_administrator")),
+):
+    """Forward a validated company logo to the target environment's brand store."""
+    raw_bytes = await file.read(MAX_LOGO_BYTES + 1)
+    if len(raw_bytes) > MAX_LOGO_BYTES:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "Logo exceeds the 256 KB limit.")
+    try:
+        mime = validate_logo_bytes(raw_bytes, alt_en=alt_en, alt_fr=alt_fr)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    return await dispatch_mutating_action(
+        env_param=env,
+        header_target_env=x_target_environment,
+        user=user,
+        required_role="brand_administrator",
+        service_key="portal",
+        method="POST",
+        downstream_path="/api/v1/admin/brand/logo",
+        action_name="brand.logo_upload",
+        resource_label="portal:brand:logo",
+        correlation_id=get_request_correlation_id(request),
+        idempotency_key=idempotency_key,
+        payload={"alt_en": alt_en.strip(), "alt_fr": alt_fr.strip()},
+        files={"file": ("logo", raw_bytes, mime)},
     )
 
 

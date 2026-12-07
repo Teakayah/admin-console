@@ -314,10 +314,33 @@ def test_cross_app_scenario_3_branding_lifecycle_and_audit_correlation(full_plat
     """Scenario 3: brand_administrator previews, publishes, and restores branding with correlation IDs."""
     console: TestClient = full_platform["console"]
     portal: TestClient = full_platform["portal"]
+    logo_bytes = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d4944415408d763f8ffffff7f0009fb03fd054345ca0000000049454e44ae426082"
+    )
+    logo_route = "/api/v1/console/brand/logo?env=development"
+    logo_file = {"file": ("company.png", logo_bytes, "image/png")}
+    logo_alt = {"alt_en": "Northstar Civic logo", "alt_fr": "Logo Northstar Civic"}
+    upload_headers = {**_auth("mock-brand-admin"), "Idempotency-Key": "cross-app-logo-001"}
+    assert console.post(logo_route, files=logo_file, data=logo_alt, headers=_auth("mock-ops-viewer")).status_code == 403
+    assert console.post(
+        logo_route, files=logo_file, data=logo_alt, headers={**upload_headers, "X-Target-Environment": "staging"},
+    ).status_code == 409
+    upload = console.post(logo_route, files=logo_file, data=logo_alt, headers=upload_headers)
+    assert upload.status_code == 200
+    logo_url = upload.json()["downstream_result"]["logo_url"]
+    replay = console.post(logo_route, files=logo_file, data=logo_alt, headers=upload_headers)
+    assert replay.json()["idempotent_replay"] is True
+    assert replay.json()["downstream_result"]["logo_url"] == logo_url
+    assert console.post(
+        logo_route, files=logo_file, data={**logo_alt, "alt_en": "Different logo"}, headers=upload_headers,
+    ).status_code == 409
+    assert portal.get(logo_url).content == logo_bytes
+    assert portal.get(logo_url).headers["X-Content-Type-Options"] == "nosniff"
 
     brand_payload = {
         "company_name": "Northstar Civic",
-        "logo_url": "/logo-mark.svg",
+        "logo_url": logo_url,
         "logo_alt_en": "Northstar Civic logo",
         "logo_alt_fr": "Logo Northstar Civic",
         "default_theme_mode": "dark",
@@ -352,6 +375,7 @@ def test_cross_app_scenario_3_branding_lifecycle_and_audit_correlation(full_plat
     assert active_v2.json()["version"] == 2
     assert active_v2.json()["company_name"] == "Northstar Civic"
     assert active_v2.json()["default_theme_mode"] == "dark"
+    assert active_v2.json()["logo_url"] == logo_url
 
     # Restore v1 -> creates v3 with default editorial profile
     cid_res = "cid-brand-res-002"

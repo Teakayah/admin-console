@@ -1,17 +1,28 @@
 """Overview, environment registry, and unified audit trail routes."""
 from __future__ import annotations
 
-from typing import Optional
+from datetime import datetime, timezone
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel
 
 from src.auth import AuthenticatedUser, require_console_role
 from src.config import load_environments_registry
 from src.correlation import get_request_correlation_id
-from src.models import AuditQueryResponse, EnvironmentSummary, OverviewResponse
-from src.services.aggregator import fetch_overview, fetch_unified_audit
+from src.models import AuditQueryResponse, EnvironmentSummary, OverviewResponse, ServiceStatusPanel
+from src.services.aggregator import fetch_overview, fetch_table_api_status, fetch_unified_audit, table_notification_follows
 
 router = APIRouter(prefix="/api/v1/console", tags=["console-overview"])
+
+
+class NotificationFollowRequest(BaseModel):
+    following: bool
+
+
+class NotificationFollowResponse(BaseModel):
+    following: bool
+    browser_scope: str
 
 
 @router.get("/environments", response_model=list[EnvironmentSummary])
@@ -56,11 +67,44 @@ async def get_overview(
     return await fetch_overview(env_name=env, user=user, correlation_id=cid)
 
 
+@router.get("/table-api/status", response_model=ServiceStatusPanel)
+async def get_table_api_status(
+    request: Request,
+    env: str = Query(default="development", min_length=1, max_length=64),
+    trend_minutes: Literal["15", "60"] | None = None,
+    user: AuthenticatedUser = Depends(require_console_role("operations_viewer")),
+):
+    """Check only the Table Data API, without polling the other platform services."""
+    return await fetch_table_api_status(
+        env_name=env, user=user, correlation_id=get_request_correlation_id(request), trend_minutes=trend_minutes,
+    )
+
+
+@router.get("/table-api/follow", response_model=NotificationFollowResponse)
+def get_table_api_follow(
+    env: str = Query(default="development", min_length=1, max_length=64),
+    user: AuthenticatedUser = Depends(require_console_role("operations_viewer")),
+):
+    follows = table_notification_follows(env, user)
+    return NotificationFollowResponse(following=follows.followed_since() is not None, browser_scope=follows.browser_scope)
+
+
+@router.put("/table-api/follow", response_model=NotificationFollowResponse)
+def set_table_api_follow(
+    body: NotificationFollowRequest,
+    env: str = Query(default="development", min_length=1, max_length=64),
+    user: AuthenticatedUser = Depends(require_console_role("operations_viewer")),
+):
+    follows = table_notification_follows(env, user)
+    follows.set_following(body.following, now=datetime.now(timezone.utc))
+    return NotificationFollowResponse(following=follows.followed_since() is not None, browser_scope=follows.browser_scope)
+
+
 @router.get("/audit", response_model=AuditQueryResponse)
 async def get_unified_audit(
     request: Request,
     env: str = Query(default="development", min_length=1, max_length=64),
-    correlation_id: Optional[str] = Query(default=None, max_length=64),
+    correlation_id: Optional[str] = Query(default=None, max_length=128),
     service: Optional[str] = Query(default=None, max_length=64),
     actor: Optional[str] = Query(default=None, max_length=128),
     action: Optional[str] = Query(default=None, max_length=128),

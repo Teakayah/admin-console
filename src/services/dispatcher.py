@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from hashlib import sha256
 from typing import Any, Optional
 
 import httpx
@@ -83,6 +84,7 @@ async def dispatch_mutating_action(
     correlation_id: str,
     idempotency_key: Optional[str] = None,
     payload: Optional[dict[str, Any]] = None,
+    files: dict[str, tuple[str, bytes, str]] | None = None,
 ) -> ActionDispatchResult:
     """Validate role + env scope, enforce Redis idempotency, dispatch downstream, and record audit."""
     env_cfg = resolve_and_validate_target_env(
@@ -97,6 +99,8 @@ async def dispatch_mutating_action(
         "path": downstream_path,
         "payload": payload or {},
     }
+    if files:
+        idemp_payload["files"] = {name: sha256(content).hexdigest() for name, (_, content, _) in files.items()}
     scoped_action = f"{action_name}:{env_cfg.name}"
 
     idem_redis_key: Optional[str] = None
@@ -156,7 +160,9 @@ async def dispatch_mutating_action(
             resp = await client.request(
                 method=method.upper(),
                 url=downstream_path,
-                json=payload if payload is not None else None,
+                json=payload if not files else None,
+                data=payload if files else None,
+                files=files,
                 headers=headers,
             )
     except httpx.HTTPError as exc:

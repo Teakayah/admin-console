@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
+from time import perf_counter
 from typing import Any, Optional
 
 import httpx
 from fastapi import HTTPException, status
+from platform_core.notifications import NotificationFollows, filter_follow_events
 
 from src.auth import AuthenticatedUser
 from src.config import (
     EnvironmentConfig,
     get_downstream_status_timeout,
     get_environment_config,
+    get_tenant_id,
 )
 from src.http_client import get_async_client
 from src.models import (
@@ -42,6 +46,15 @@ def _require_env_viewer(env_name: str, user: AuthenticatedUser) -> EnvironmentCo
     return env_cfg
 
 
+def table_notification_follows(env_name: str, user: AuthenticatedUser) -> NotificationFollows:
+    env_cfg = _require_env_viewer(env_name, user)
+    store = get_store()
+    return NotificationFollows(
+        store.redis, namespace=store.key_prefix, topic="api-monitor",
+        environment=env_cfg.name, principal_id=f"{get_tenant_id() or 'local'}:{user.oid}",
+    )
+
+
 def _resolve_diag_url(
     env_cfg: EnvironmentConfig, service_key: str, raw_diag: Optional[str]
 ) -> str:
@@ -61,6 +74,8 @@ async def _fetch_single_status(
     user: AuthenticatedUser,
     correlation_id: str,
     timeout: float,
+    trend_minutes: str | None = None,
+    notification_since: datetime | None = None,
 ) -> ServiceStatusPanel:
     store = get_store()
     base_url = env_cfg.service_url(service_key)
@@ -72,9 +87,15 @@ async def _fetch_single_status(
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
+    probe_latency_ms = None
     try:
         async with get_async_client(base_url=base_url, timeout=timeout) as client:
-            resp = await client.get("/api/v1/admin/status", headers=headers)
+            started = perf_counter()
+            params = {"trend_minutes": trend_minutes} if trend_minutes else {}
+            if notification_since is not None:
+                params["include_notifications"] = "true"
+            resp = await client.get("/api/v1/admin/status", headers=headers, params=params)
+            probe_latency_ms = round((perf_counter() - started) * 1000)
 
         if resp.status_code >= 500:
             raise httpx.HTTPStatusError(
@@ -114,6 +135,7 @@ async def _fetch_single_status(
                 metrics={},
                 diagnostics_url=diag_url,
                 http_status=resp.status_code,
+                probe_latency_ms=probe_latency_ms,
             )
 
         payload = resp.json()
@@ -126,6 +148,10 @@ async def _fetch_single_status(
         diag_url = _resolve_diag_url(env_cfg, service_key, payload.get("diagnostics_url"))
         last_sync = payload.get("last_successful_sync_at")
         metrics = sanitize_details(payload.get("metrics") or {})
+        events = metrics.pop("notification_events", [])
+        base_metrics = {key: value for key, value in metrics.items() if key != "request_trend"}
+        if notification_since is not None and is_healthy:
+            metrics["notification_events"] = filter_follow_events(events, since=notification_since)
         version = str(payload.get("version") or "unknown")
         git_sha = str(payload.get("git_sha") or "unknown")
         last_failure = payload.get("last_failure")
@@ -140,7 +166,7 @@ async def _fetch_single_status(
             last_successful_at=last_ok,
             last_successful_sync_at=last_sync,
             last_failure=last_failure,
-            metrics=metrics,
+            metrics=base_metrics,
             diagnostics_url=diag_url,
         )
         return ServiceStatusPanel(
@@ -157,6 +183,7 @@ async def _fetch_single_status(
             metrics=metrics,
             diagnostics_url=diag_url,
             http_status=resp.status_code,
+            probe_latency_ms=probe_latency_ms,
         )
 
     except Exception as exc:
@@ -197,7 +224,24 @@ async def _fetch_single_status(
             metrics=prior.get("metrics", {}) if prior else {},
             diagnostics_url=diag_url,
             http_status=http_code,
+            probe_latency_ms=probe_latency_ms,
         )
+
+
+async def fetch_table_api_status(
+    *, env_name: str, user: AuthenticatedUser, correlation_id: str,
+    trend_minutes: str | None = None,
+) -> ServiceStatusPanel:
+    """Check Table Data API with the operator's permissions for this environment."""
+    return await _fetch_single_status(
+        env_cfg=_require_env_viewer(env_name, user),
+        service_key="table_data_api",
+        user=user,
+        correlation_id=correlation_id,
+        timeout=get_downstream_status_timeout(),
+        trend_minutes=trend_minutes,
+        notification_since=table_notification_follows(env_name, user).followed_since(),
+    )
 
 
 async def fetch_overview(

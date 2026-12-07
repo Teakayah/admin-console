@@ -3,17 +3,18 @@ from __future__ import annotations
 
 import logging
 import uuid
-from html import escape
 from typing import Any
 
 import streamlit as st
 from platform_ui.chrome import build_brand_logo_html, render_confirmation_modal
-from platform_ui.tokens import contrast_ratio, validate_palette_contrast
+from platform_ui.components import build_brand_preview_card_html
+from platform_ui.tokens import MAX_LOGO_BYTES, contrast_ratio, validate_logo_bytes, validate_palette_contrast
 
 from src.config import DEFAULT_BRAND_PROFILE, DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS
 from src.ui.client import ConsoleBackendClient, translate
 
 logger = logging.getLogger(__name__)
+_ADDITIONAL_TOKENS = ("paper_deep", "ink_60", "ink_40", "border_control", "accent_ink")
 
 
 def _extract_error(resp) -> str:
@@ -27,14 +28,15 @@ def _extract_error(resp) -> str:
 def _render_brand_samples(profile: dict[str, Any], *, locale: str) -> None:
     """Show validated light and dark color samples using the shared logo renderer."""
     logo = build_brand_logo_html(profile, locale=locale)
-    name = escape(profile["company_name"])
     for column, mode in zip(st.columns(2), ("light", "dark"), strict=True):
-        tokens = profile[f"{mode}_tokens"]
-        label = escape(translate(f"app.theme_{mode}", locale=locale))
         column.html(
-            f'<div class="admin-brand-sample" style="--sample-paper:{tokens["paper"]};'
-            f'--sample-ink:{tokens["ink"]};--sample-accent:{tokens["accent"]};">'
-            f'<p>{label}</p><div class="platform-brand">{logo}<strong>{name}</strong></div></div>'
+            build_brand_preview_card_html(
+                str(profile["company_name"]),
+                profile[f"{mode}_tokens"],
+                mode_label=translate(f"app.theme_{mode}", locale=locale),
+                logo_html=logo,
+                card_class="admin-brand-sample",
+            )
         )
 
 
@@ -70,7 +72,20 @@ def render_branding_panel(
         )
         return
 
+    editor_identity = (env_name, active_brand.get("version"))
+    if st.session_state.get("brand_editor_identity") != editor_identity:
+        for key in ("brand_company_name", "brand_logo_url", "brand_logo_alt_en", "brand_logo_alt_fr", "brand_default_theme",
+                    "brand_logo_preview", "brand_uploaded_logo"):
+            st.session_state.pop(key, None)
+        for mode in ("light", "dark"):
+            for token in ("paper", "ink", "accent", *_ADDITIONAL_TOKENS):
+                st.session_state.pop(f"brand_{mode}_{token}", None)
+        st.session_state["brand_editor_identity"] = editor_identity
+
     pending = st.session_state.get("brand_pending_confirm")
+    if pending and pending.get("environment") != env_name:
+        st.session_state.pop("brand_pending_confirm", None)
+        pending = None
     if pending:
         decision = render_confirmation_modal(
             title=translate("modal.confirm_title", locale=locale),
@@ -89,6 +104,8 @@ def render_branding_panel(
                 pending["path"],
                 params={"env": env_name},
                 json_body=pending.get("payload"),
+                form=pending.get("form"),
+                files=pending.get("files"),
                 target_env=env_name,
                 idempotency_key=str(uuid.uuid4()),
             )
@@ -98,6 +115,11 @@ def render_branding_panel(
                     translate("branding.action_error", locale=locale, detail=_extract_error(resp)),
                 )
             else:
+                if pending.get("files"):
+                    saved = resp.json()["downstream_result"]
+                    st.session_state["brand_logo_url"] = saved["logo_url"]
+                    st.session_state["brand_uploaded_logo"] = saved["logo_url"]
+                    st.session_state["brand_logo_preview"] = pending["files"]["file"][1]
                 st.session_state.pop("_brand_client_cache", None)
                 cid = resp.json().get("correlation_id", "")
                 st.session_state["brand_feedback"] = (
@@ -189,6 +211,43 @@ def render_branding_panel(
 
     edited_light = {**base_light, "paper": light_paper.strip(), "ink": light_ink.strip(), "accent": light_accent.strip()}
     edited_dark = {**base_dark, "paper": dark_paper.strip(), "ink": dark_ink.strip(), "accent": dark_accent.strip()}
+    with st.expander(translate("branding.additional_colors", locale=locale)):
+        for column, mode, tokens in zip(st.columns(2), ("light", "dark"), (edited_light, edited_dark), strict=True):
+            with column:
+                st.caption(translate(f"app.theme_{mode}", locale=locale))
+                for token in _ADDITIONAL_TOKENS:
+                    tokens[token] = st.color_picker(
+                        translate(f"branding.color_{token}", locale=locale), value=tokens[token],
+                        key=f"brand_{mode}_{token}",
+                    )
+
+    with st.expander(translate("branding.logo_upload_title", locale=locale)):
+        uploaded = st.file_uploader(
+            translate("branding.logo_file", locale=locale), type=["png", "jpeg", "jpg", "webp"],
+            key="brand_logo_upload", max_upload_size=1,
+        )
+        if st.button(translate("branding.logo_upload", locale=locale), key="brand_upload_button", disabled=uploaded is None):
+            if uploaded.size > MAX_LOGO_BYTES:
+                st.error(translate("branding.logo_invalid", locale=locale))
+            else:
+                raw = uploaded.getvalue()
+                try:
+                    mime = validate_logo_bytes(raw, alt_en=logo_alt_en, alt_fr=logo_alt_fr)
+                except ValueError:
+                    st.error(translate("branding.logo_invalid", locale=locale))
+                else:
+                    st.session_state["brand_pending_confirm"] = {
+                        "label": translate("branding.logo_upload", locale=locale),
+                        "method": "POST",
+                        "path": "/api/v1/console/brand/logo",
+                        "form": {"alt_en": logo_alt_en, "alt_fr": logo_alt_fr},
+                        "files": {"file": ("logo", raw, mime)},
+                        "environment": env_name,
+                    }
+                    st.rerun()
+        staged = st.session_state.get("brand_logo_preview")
+        if staged and st.session_state.get("brand_uploaded_logo") == logo_url:
+            st.image(staged, width=140, caption=translate("branding.logo_staged", locale=locale))
 
     payload = {
         "company_name": company_name.strip() or "Data Platform",
@@ -244,6 +303,7 @@ def render_branding_panel(
                 "method": "POST",
                 "path": "/api/v1/console/brand/publish",
                 "payload": payload,
+                "environment": env_name,
             }
             st.rerun()
     with b3:
@@ -253,6 +313,7 @@ def render_branding_panel(
                 "method": "POST",
                 "path": "/api/v1/console/brand/reset",
                 "payload": None,
+                "environment": env_name,
             }
             st.rerun()
 
@@ -288,6 +349,7 @@ def render_branding_panel(
                             "method": "POST",
                             "path": f"/api/v1/console/brand/restore/{ver}",
                             "payload": None,
+                            "environment": env_name,
                         }
                         st.rerun()
     else:

@@ -10,11 +10,15 @@ import streamlit as st
 from platform_ui.chrome import (
     render_footer,
     render_header,
+    render_signin_hero,
     render_signin_view,
 )
+from platform_ui.components import render_section_header
+from platform_ui.icons import FAVICON_PATH
 from platform_ui.theme import DEFAULT_BRAND_PROFILE, get_theme_mode, inject_theme_css, normalize_brand_profile
 
 from src.config import get_environment, get_redirect_uri, load_environments_registry
+from src.ui.api_monitor import render_api_monitor, render_api_monitor_controls
 from src.ui.audit import render_audit_panel
 from src.ui.branding import render_branding_panel
 from src.ui.client import (
@@ -64,9 +68,12 @@ def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[
 
 
 def main() -> None:
+    icon_arg = str(FAVICON_PATH) if FAVICON_PATH.exists() else None
     st.set_page_config(
         page_title="Internal Admin Console",
+        page_icon=icon_arg,
         layout="wide",
+        initial_sidebar_state="collapsed",
     )
 
     if "ac_locale" not in st.session_state:
@@ -90,26 +97,39 @@ def main() -> None:
 
     brand_profile = _resolve_brand_profile(client, env_name)
     theme_mode = get_theme_mode(brand_profile["default_theme_mode"], preferences=theme_prefs)
-    inject_theme_css(brand_profile, theme_mode=theme_mode)
-    st.html(Path(__file__).parent / "src" / "ui" / "editorial.css")
+    inject_theme_css(
+        brand_profile, theme_mode=theme_mode,
+        app_stylesheet=Path(__file__).parent / "src" / "ui" / "editorial.css",
+    )
 
     if not user:
         header_state = render_header(
             app_title=translate("app.title", locale=locale),
             brand_profile=brand_profile,
+            brand_badge="OPS",
             locale=locale,
             theme_mode=theme_mode,
             theme_preferences=theme_prefs,
-            inject_observer=False,
+            page_title=translate("app.title", locale=locale),
+            inject_observer=True,
         )
         if header_state["locale"] != locale or header_state["theme_mode"] != theme_mode:
             st.session_state["ac_locale"] = header_state["locale"]
             st.rerun()
 
         intro, action = st.columns([6, 4], gap="large")
-        with intro, st.container(key="platform_signin_intro"):
-            st.title(translate("auth.headline", locale=locale), anchor=False)
-            st.write(translate("auth.subcopy", locale=locale))
+        with intro:
+            render_signin_hero(
+                brand_profile,
+                title=translate("app.title", locale=locale),
+                eyebrow=translate("auth.eyebrow", locale=locale),
+                headline=translate("auth.headline", locale=locale),
+                subcopy=translate("auth.subcopy", locale=locale),
+                badges=[
+                    {"label": translate("app.eyebrow", locale=locale), "variant": "accent", "icon": "shield"}
+                ],
+                locale=locale,
+            )
 
         redirect = urlsplit(get_redirect_uri())
         auth_url = f"{redirect.scheme}://{redirect.netloc}/api/v1/auth/login" if session_status.get("entra_configured") else None
@@ -150,23 +170,37 @@ def main() -> None:
 
     nav_tabs = [
         ("overview", translate("nav.overview", locale=locale)),
+        ("api_monitor", translate("nav.api_monitor", locale=locale)),
         ("operations", translate("nav.operations", locale=locale)),
         ("branding", translate("nav.branding", locale=locale)),
         ("governance", translate("nav.governance", locale=locale)),
         ("audit", translate("nav.audit", locale=locale)),
     ]
+    nav_icons = {
+        "overview": "activity",
+        "api_monitor": "barChart",
+        "operations": "refresh",
+        "branding": "tag",
+        "governance": "shield",
+        "audit": "book",
+    }
 
+    active_tab_id = st.session_state["ac_tab"]
     header_state = render_header(
         app_title=translate("app.title", locale=locale),
         brand_profile=brand_profile,
+        brand_badge="OPS",
         nav_tabs=nav_tabs,
-        active_tab=st.session_state["ac_tab"],
+        nav_icons=nav_icons,
+        show_nav_indices=True,
+        active_tab=active_tab_id,
         locale=locale,
         theme_mode=theme_mode,
         theme_preferences=theme_prefs,
         user_email=str(user.get("email") or ""),
         user_role=role_label,
-        inject_observer=False,
+        page_title=f"{translate(f'{active_tab_id}.title', locale=locale)} — {translate('app.title', locale=locale)}",
+        inject_observer=True,
     )
 
     if header_state["signed_out"]:
@@ -174,6 +208,8 @@ def main() -> None:
         st.session_state.pop("ops_pending_confirm", None)
         st.session_state.pop("brand_pending_confirm", None)
         st.session_state.pop("gov_pending_confirm", None)
+        st.session_state.pop("api_monitor_checks", None)
+        st.session_state.pop("api_monitor_alert_filter", None)
         st.rerun()
 
     if header_state["locale"] != locale or header_state["theme_mode"] != theme_mode:
@@ -186,6 +222,16 @@ def main() -> None:
 
     environments = client.list_environments()
     env_by_name = {e["name"]: e for e in environments}
+    if st.query_params.get("notification_view") == "api_monitor":
+        target_env = st.query_params.get("env")
+        if target_env in env_by_name and env_by_name[target_env]["can_view"]:
+            st.session_state["ac_env"] = target_env
+            st.session_state["ac_tab"] = "api_monitor"
+        st.query_params.from_dict({
+            key: st.query_params.get_all(key)
+            for key in st.query_params if key not in {"notification_view", "env"}
+        })
+        st.rerun()
     env_names = list(env_by_name.keys()) or ["development"]
     if env_name not in env_by_name:
         env_name = env_names[0]
@@ -194,7 +240,13 @@ def main() -> None:
     active_tab = st.session_state["ac_tab"]
     active_env_meta = env_by_name.get(env_name, {})
     env_label = str(active_env_meta.get("label_fr" if locale == "fr" else "label_en", env_name))
-    st.title(translate(f"{active_tab}.title", locale=locale), anchor=False)
+    title = translate(f"{active_tab}.title", locale=locale)
+    if active_tab == "api_monitor":
+        render_section_header(title, level=1)
+    else:
+        st.title(title, anchor=False)
+
+    auto_refresh = False
     with st.container(key="admin_context", horizontal=True, vertical_alignment="bottom"):
         chosen_env = st.selectbox(
             translate("app.environment_label", locale=locale),
@@ -211,12 +263,18 @@ def main() -> None:
             st.rerun()
         if active_tab == "overview":
             st.button(translate("overview.refresh", locale=locale), key="overview_refresh_btn")
+        elif active_tab == "api_monitor":
+            auto_refresh = render_api_monitor_controls(
+                locale=locale, docs_url=active_env_meta.get("diagnostics_links", {}).get("table_api_docs"),
+            )
 
     if env_name == "production":
         st.warning(translate("app.production_warning", locale=locale))
 
     if active_tab == "overview":
         render_overview_panel(client, env_name=env_name, env_label=env_label, locale=locale)
+    elif active_tab == "api_monitor":
+        render_api_monitor(client, env_name=env_name, env_label=env_label, locale=locale, auto_refresh=auto_refresh)
     elif active_tab == "operations":
         render_operations_panel(
             client,

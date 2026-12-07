@@ -82,6 +82,7 @@ class ServiceStatusPanel(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     diagnostics_url: Optional[str] = None
     http_status: Optional[int] = None
+    probe_latency_ms: int | None = None
 
 
 class OverviewResponse(BaseModel):

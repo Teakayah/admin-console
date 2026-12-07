@@ -125,6 +125,8 @@ class ConsoleBackendClient:
         *,
         params: Optional[dict[str, Any]] = None,
         json_body: Optional[dict[str, Any]] = None,
+        form: dict[str, str] | None = None,
+        files: dict[str, tuple[str, bytes, str]] | None = None,
         target_env: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         correlation_id: Optional[str] = None,
@@ -140,6 +142,8 @@ class ConsoleBackendClient:
             url=path,
             params=params,
             json=json_body,
+            data=form,
+            files=files,
             headers=headers,
         )
 
@@ -180,6 +184,22 @@ class ConsoleBackendClient:
         resp = self.request("GET", "/api/v1/console/overview", params={"env": env})
         resp.raise_for_status()
         return resp.json()
+
+    def get_table_api_status(self, env: str, *, trend_minutes: int = 15) -> dict[str, Any]:
+        resp = self.request("GET", "/api/v1/console/table-api/status", params={"env": env, "trend_minutes": trend_minutes})
+        resp.raise_for_status()
+        return resp.json()
+
+    def get_table_api_follow(self, env: str) -> dict[str, Any]:
+        resp = self.request("GET", "/api/v1/console/table-api/follow", params={"env": env})
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_table_api_follow(self, env: str, following: bool) -> None:
+        resp = self.request(
+            "PUT", "/api/v1/console/table-api/follow", params={"env": env}, json_body={"following": following},
+        )
+        resp.raise_for_status()
 
     def get_active_brand(self, env: str) -> dict[str, Any]:
         resp = self.request("GET", "/api/v1/console/brand/active", params={"env": env})

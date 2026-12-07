@@ -85,6 +85,121 @@ def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, mon
         reset_store()
 
 
+def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypatch):
+    sim = _setup_streamlit_env(tmp_path, monkeypatch)
+    try:
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
+        _click_button(at, "platform_persona_mock-ops-viewer")
+        at.run()
+        _click_button(at, "platform_nav_api_monitor")
+        at.run()
+        assert not at.exception
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert '<h1 class="platform-section-title">Table Data API monitor</h1>' in html
+        assert at.toggle(key="api_monitor_auto_refresh").value is False
+        assert len(at.session_state["api_monitor_checks"]["development"]) == 1
+        assert 'class="platform-kpi-strip"' in html
+        assert '<div class="platform-eyebrow">Queued exports</div><div class="platform-kpi-value">2</div>' in html
+        assert "Oldest waiting · 92 s" in html
+        assert '<div class="platform-eyebrow">Failed exports in the last hour</div><div class="platform-kpi-value">4</div>' in html
+        assert 'class="platform-editorial-table"' in html
+        assert "/api/v1/exports" in html
+        assert "support-42" in html
+        assert "export queue has stopped moving" in html
+        assert any("320 s observed" in element.value for element in at.caption)
+        assert "Active since" in html
+        assert "6 of 11 requests" in html
+        assert at.get("vega_lite_chart")
+
+        at.text_input(key="api_monitor_error_search").set_value("different-id").run()
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert "No recent request error matches this ID" in html
+        assert "support-42" not in html
+
+        _click_button(at, "platform_lang_fr")
+        at.run()
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert '<h2 class="platform-section-title">Requêtes clientes</h2>' in html
+        assert "Exports et synchronisation" in html
+        _click_button(at, "platform_lang_en")
+        at.run()
+
+        sim.table_api_fail = True
+        _click_button(at, "api_monitor_refresh")
+        at.run()
+        assert not at.exception
+        assert at.session_state["api_monitor_checks"]["development"][0][1] == "unavailable"
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert 'class="platform-kpi-strip"' not in html
+        assert "Current activity is unavailable" in html
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
+def test_api_monitor_trend_filters_and_alert_actions(tmp_path, monkeypatch):
+    sim = _setup_streamlit_env(tmp_path, monkeypatch)
+    try:
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
+        _click_button(at, "platform_persona_mock-ops-viewer")
+        at.run()
+        _click_button(at, "platform_nav_api_monitor")
+        at.run()
+        assert sim.call_counts["table_api_trend_15"] == 1
+        at.selectbox(key="api_monitor_trend_minutes").select(60).run()
+        assert sim.call_counts["table_api_trend_60"] == 1
+        at.selectbox(key="api_monitor_trend_route").select("POST /api/v1/exports").run()
+        at.selectbox(key="api_monitor_trend_metric").select("error_rate").run()
+        assert not at.exception
+        assert "5xx rate (%)" in "\n".join(el.proto.body for el in at.get("html"))
+        chart, = at.get("vega_lite_chart")
+        assert chart.proto.datasets[0].name == "api_trend"
+
+        _click_button(at, "platform_lang_fr")
+        at.run()
+        assert at.selectbox(key="api_monitor_trend_minutes").value == 60
+        at.selectbox(key="api_monitor_trend_metric").select("p95_ms").run()
+        assert any("borne supérieure" in element.value for element in at.caption)
+
+        _click_button(at, "api_monitor_alert_errors")
+        at.run()
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert "support-503" in html and "support-42" not in html
+
+        _click_button(at, "api_monitor_export_queue_stalled_exports")
+        at.run()
+        assert not at.exception
+        assert at.session_state["ac_tab"] == "operations"
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
+def test_api_monitor_follow_and_notification_link(tmp_path, monkeypatch):
+    _setup_streamlit_env(tmp_path, monkeypatch)
+    try:
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
+        at.query_params.update({"notification_view": "api_monitor", "env": "development"})
+        _click_button(at, "platform_persona_mock-ops-viewer")
+        at.run()
+        assert at.session_state["ac_tab"] == "api_monitor"
+        assert "notification_view" not in at.query_params
+        assert _get_button(at, "api_monitor_follow").label == "Follow this page"
+        _click_button(at, "api_monitor_follow")
+        at.run()
+        assert not at.exception
+        assert _get_button(at, "api_monitor_follow").label == "Unfollow this page"
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert "Enable Chrome notifications" in html and "data-notifications" in html
+        _click_button(at, "api_monitor_follow")
+        at.run()
+        assert _get_button(at, "api_monitor_follow").label == "Follow this page"
+        assert all("data-notifications" not in el.proto.body for el in at.get("html"))
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
 def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_path, monkeypatch):
     sim = _setup_streamlit_env(tmp_path, monkeypatch)
     try:
@@ -238,3 +353,19 @@ def test_streamlit_sanitized_errors_and_dynamic_default_environment(tmp_path, mo
     finally:
         clear_http_overrides()
         reset_store()
+
+
+def test_admin_console_widgets_pass_wcag_css_audit():
+    from platform_ui.theme import DEFAULT_BRAND_PROFILE, audit_theme_css_wcag, build_theme_css, discover_streamlit_widgets
+
+    discovered = discover_streamlit_widgets([BASE_DIR / "app.py", BASE_DIR / "src" / "ui"])
+    assert {
+        "button", "link_button", "selectbox", "number_input", "dataframe", "toggle", "checkbox",
+        "file_uploader", "color_picker",
+    } <= discovered
+    for mode in ("light", "dark", "system"):
+        violations = audit_theme_css_wcag(
+            build_theme_css(DEFAULT_BRAND_PROFILE, theme_mode=mode, airgapped=True),
+            required_widgets=discovered,
+        )
+        assert violations == [], f"Admin Console WCAG CSS audit failed in {mode}: {violations}"

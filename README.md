@@ -24,6 +24,14 @@ docker compose up --build -d
 
 Open the standalone UI at `http://localhost:8501`. In the full platform demo, open it at `http://localhost:8010`.
 
+Open **API monitor** as an Operations Viewer or an equivalent role for the target environment. The page shows Table Data API health, request counts and p95 latency, export progress, snapshot freshness, and active alerts. Use **Recent request errors** to search by correlation ID and **Open Swagger** to explore the API. Refresh manually or enable a check every 30 seconds while the page is open. The recent health checks are kept in the browser session. The API evaluates alerts independently of the console.
+
+Choose **Follow this page** in API Monitor for the selected environment, then choose **Enable Chrome notifications** and approve the browser prompt. Following turns on checks every 30 seconds while API Monitor is open. A new firing or recovery event opens its environment in API Monitor when clicked. Use **Unfollow this page** to stop delivery. Preferences are scoped to your account and environment. Chrome permissions are per site and browser profile.
+
+For an internal deployment, open Admin Console over HTTPS using a certificate trusted by the workstation. The API and Console use the existing internal service connections and Redis. Chrome displays the notification on Windows without a hosted push service. Keep API Monitor open to receive desktop notifications. The feed retains events for up to 15 minutes.
+
+Open **Branding Studio** as a Brand Administrator for the selected environment to manage the company name, logo, and light and dark palettes. Upload a PNG, JPEG, or WEBP up to 256 KB with English and French alt text, then publish the profile to activate it in Data Portal.
+
 ## Verification
 
 Install the requirements alongside the sibling shared packages, then run pytest:
