@@ -13,6 +13,7 @@ from platform_ui.i18n import format_number_locale
 from platform_ui.icons import material_icon
 from platform_ui.notifications import render_browser_notifications
 
+from src.ui.cache_advisor import render_cache_advisor
 from src.ui.client import ConsoleBackendClient, translate
 from src.ui.overview import format_status_timestamp, readiness_rows, render_status_details
 
@@ -20,7 +21,24 @@ logger = logging.getLogger(__name__)
 
 _HISTORY_SIZE = 12
 _REFRESH_SECONDS = 30
-_ALERT_CODES = ("sync_stale", "export_worker_stale", "export_queue_stalled", "server_errors_sustained")
+_ALERT_CODES = (
+    "sync_stale",
+    "export_worker_stale",
+    "export_queue_stalled",
+    "server_errors_sustained",
+    "cache_hit_rate_low",
+    "cache_backend_bypass",
+    "warmup_failed",
+    "warmup_overdue",
+    "schema_drift_detected",
+)
+_WARMUP_BADGES = {
+    "idle": "default",
+    "completed": "granted",
+    "partial_failure": "accent",
+    "held_dq_failed": "accent",
+    "failed": "restricted",
+}
 _HEALTH_BADGES = {"healthy": "granted", "degraded": "restricted", "unavailable": "restricted"}
 _TREND_KEY = "api_monitor_trend_minutes"
 _TREND_WINDOW_KEY = "api_monitor_trend_window"
@@ -226,7 +244,7 @@ def _render_alerts(evaluation: dict[str, Any], *, locale: str, env_name: str) ->
         if code in {"export_queue_stalled", "export_worker_stale"} and st.button(
             _label("alert_open_exports", locale), key=f"api_monitor_{code}_exports", icon=material_icon("arrow"),
         ):
-            st.session_state["ac_tab"] = "operations"
+            st.session_state["api_monitor_expand_exports"] = True
             st.rerun()
 
 
@@ -256,20 +274,22 @@ def _render_worker_activity(panel: dict[str, Any], *, locale: str) -> None:
     )
 
 
-def _render_request_errors(errors: list[dict[str, Any]], *, locale: str, env_name: str) -> None:
+def _render_request_errors(errors: list[dict[str, Any]] | None, *, locale: str, env_name: str) -> None:
     filter_env, routes = st.session_state.get("api_monitor_alert_filter", (None, []))
     if filter_env != env_name:
         routes = []
-    if not errors and not routes:
-        return
     title = _label("request_errors", locale)
-    with st.expander(title, icon=material_icon("search"), expanded=bool(routes)):
+    search_active = bool(st.session_state.get("api_monitor_error_search"))
+    with st.expander(title, icon=material_icon("search"), expanded=bool(routes or search_active)):
         if routes:
             st.caption(_label("alert_showing_errors", locale))
             if st.button(_label("alert_clear_filter", locale), key="api_monitor_clear_alert_filter"):
                 st.session_state.pop("api_monitor_alert_filter", None)
                 routes = []
         search = st.text_input(_label("find_correlation", locale), max_chars=128, key="api_monitor_error_search").strip()
+        if errors is None:
+            render_notice_strip(_label("errors_unavailable", locale), icon="search")
+            return
         rows = [
             [
                 format_status_timestamp(row["checked_at"], locale=locale),
@@ -288,7 +308,8 @@ def _render_request_errors(errors: list[dict[str, Any]], *, locale: str, env_nam
                 rows, caption=title,
             )
         else:
-            render_notice_strip(_label("error_not_found" if search else "alert_no_recent_errors", locale), icon="search")
+            message = "error_not_found" if search else "alert_no_recent_errors" if routes else "no_recent_errors"
+            render_notice_strip(_label(message, locale), icon="search")
 
 
 def _render_history(panel: dict[str, Any], *, env_name: str, locale: str) -> None:
@@ -316,8 +337,212 @@ def _render_history(panel: dict[str, Any], *, env_name: str, locale: str) -> Non
         )
 
 
+def _render_daily_warmup_strip(
+    metrics: dict[str, Any], *, locale: str, can_operate: bool,
+) -> None:
+    warm = metrics.get("warmup_summary") if isinstance(metrics.get("warmup_summary"), dict) else {}
+    csum = metrics.get("cache_summary") if isinstance(metrics.get("cache_summary"), dict) else {}
+    if not warm and not csum:
+        return
+    render_section_header(_label("daily_refresh", locale), subtitle=_label("daily_refresh_desc", locale))
+    warm_status = str(warm.get("status") or "idle")
+    status_label_key = "warmup_failed_badge" if warm_status == "failed" else f"warmup_{warm_status}"
+    cov = csum.get("warmup_coverage_pct")
+    cov_text = f"{cov}%" if isinstance(cov, (int, float)) else translate("common.none", locale=locale)
+    render_kpi_strip([
+        {"eyebrow": _label("warmup_status", locale), "value": _label(status_label_key, locale)},
+        {"eyebrow": _label("warmup_coverage", locale), "value": cov_text},
+        {"eyebrow": _label("pages_warmed", locale), "value": _number(warm.get("pages_warmed"), locale=locale)},
+        {
+            "eyebrow": _label("last_refresh", locale),
+            "value": format_status_timestamp(warm.get("completed_at"), locale=locale)
+            if warm.get("completed_at")
+            else translate("common.none", locale=locale),
+        },
+    ])
+    if can_operate and st.button(
+        _label("refresh_warm_all", locale),
+        key="api_monitor_refresh_warm_btn",
+        icon=material_icon("refresh"),
+    ):
+        st.session_state["data_apis_pending_confirm"] = {
+            "label": _label("refresh_warm_all", locale),
+            "method": "POST",
+            "path": "/api/v1/console/table-api/cache/refresh",
+            "payload": {"trigger": "manual"},
+        }
+        st.rerun()
+    with st.expander(_label("etl_webhook", locale)):
+        st.code(
+            'curl -X POST "${TABLE_DATA_API_BASE_URL}/api/v1/admin/cache/refresh" \\\n'
+            '  -H "Authorization: Bearer ${TABLE_DATA_ADMIN_TOKEN}" \\\n'
+            '  -H "X-Target-Environment: ${ENVIRONMENT}" \\\n'
+            '  -H "Idempotency-Key: daily-$(date +%Y-%m-%d)" \\\n'
+            "  -H 'Content-Type: application/json' -d '{\"trigger\":\"daily_etl\"}'",
+            language="bash",
+        )
+
+
+def _render_cache_offload(metrics: dict[str, Any], *, locale: str) -> None:
+    csum = metrics.get("cache_summary")
+    if not isinstance(csum, dict):
+        return
+    render_section_header(_label("cache_offload", locale))
+    hit_p95 = csum.get("hit_p95_ms")
+    miss_p95 = csum.get("miss_p95_ms")
+    p95_split = f"{_probe_time(hit_p95, locale=locale)} / {_probe_time(miss_p95, locale=locale)}"
+    saved_ms = csum.get("latency_saved_ms")
+    saved_meta = _label("latency_saved", locale, ms=saved_ms) if isinstance(saved_ms, int) else ""
+    total_kb = round(int(csum.get("total_cached_bytes") or 0) / 1024, 1)
+    saved_sec = csum.get("estimated_warehouse_seconds_saved", 0.0)
+    saved_dbu = csum.get("estimated_dbu_saved", 0.0)
+    render_kpi_strip([
+        {"eyebrow": _label("hit_rate", locale), "value": f"{csum.get('hit_rate_pct', 0.0)}%"},
+        {"eyebrow": _label("queries_avoided", locale), "value": _number(csum.get("warehouse_queries_avoided"), locale=locale)},
+        {"eyebrow": _label("hit_vs_miss_p95", locale), "value": p95_split, "meta": saved_meta},
+        {"eyebrow": _label("compute_saved", locale), "value": f"{saved_dbu} DBU", "meta": _label("compute_saved_meta", locale, seconds=saved_sec, dbu=saved_dbu)},
+        {
+            "eyebrow": _label("cache_footprint", locale),
+            "value": f"{total_kb} KB",
+            "meta": _label(
+                "cache_footprint_meta",
+                locale,
+                entries=_number(csum.get("total_cached_entries"), locale=locale),
+                bypasses=_number(csum.get("bypasses"), locale=locale),
+            ),
+        },
+    ])
+    if metrics.get("dq_held_datasets"):
+        render_notice_strip(
+            f"{_label('warmup_held_dq_failed', locale)}: {', '.join(metrics['dq_held_datasets'])}",
+            badge="DQ",
+            badge_variant="accent",
+            icon="warning",
+        )
+    if metrics.get("schema_drift_datasets"):
+        render_notice_strip(
+            f"{_label('schema_drift_detected', locale)} ({', '.join(metrics['schema_drift_datasets'].keys())})",
+            badge="DRIFT",
+            badge_variant="restricted",
+            icon="warning",
+        )
+
+    cache_trend = metrics.get("cache_trend")
+    if isinstance(cache_trend, dict) and cache_trend.get("series"):
+        points = cache_trend["series"]
+        plot_rows = [
+            {"minute_ms": int(datetime.fromisoformat(p["minute"]).timestamp() * 1000), "value": p["hit_rate_pct"]}
+            for p in points
+            if p.get("hit_rate_pct") is not None
+        ]
+        if plot_rows:
+            start_ms, end_ms = plot_rows[0]["minute_ms"], plot_rows[-1]["minute_ms"]
+            st.caption(_label("cache_trend", locale))
+            st.vega_lite_chart(
+                spec={
+                    "description": _label("cache_trend", locale),
+                    "background": "transparent",
+                    "data": {"name": "cache_trend"},
+                    "datasets": {"cache_trend": plot_rows},
+                    "mark": {"type": "line", "point": True},
+                    "encoding": {
+                        "x": {
+                            "field": "minute_ms", "type": "temporal", "title": _label("trend_time", locale),
+                            "scale": {"type": "utc", "domain": [start_ms, max(end_ms, start_ms + 60000)]},
+                            "axis": {"format": "%H:%M", "tickCount": 4},
+                        },
+                        "y": {
+                            "field": "value", "type": "quantitative", "title": _label("hit_rate", locale),
+                            "scale": {"domain": [0, 100]},
+                        },
+                    },
+                },
+                height=190,
+            )
+
+    per_ds = metrics.get("dataset_cache_metrics") or []
+    if per_ds:
+        render_section_header(_label("per_dataset_cache", locale), level=3)
+        render_editorial_table(
+            [
+                _label("col_dataset", locale),
+                _label("col_cache_mode", locale),
+                _label("col_hit_rate", locale),
+                _label("col_hits_misses", locale),
+                _label("col_p95_split", locale),
+                _label("col_offloaded", locale),
+                _label("col_epoch", locale),
+            ],
+            [
+                [
+                    {"text": str(ds.get("dataset_id") or ""), "mono": True},
+                    {"badge": (
+                        f"{ds.get('cache_scope', 'private')} · {ds.get('cache_ttl_seconds', 0)}s",
+                        "granted" if ds.get("cache_scope") == "group_shared" else "info",
+                    )},
+                    f"{ds.get('hit_rate_pct', 0.0)}%",
+                    f"{ds.get('hits_total', 0)} / {ds.get('misses', 0)}",
+                    f"{_probe_time(ds.get('hit_p95_ms'), locale=locale)} / {_probe_time(ds.get('miss_p95_ms'), locale=locale)}",
+                    _number(ds.get("warehouse_queries_avoided"), locale=locale),
+                    _number(ds.get("active_epoch"), locale=locale),
+                ]
+                for ds in per_ds
+            ],
+            caption=_label("per_dataset_cache", locale),
+            right_align_cols={2, 3, 4, 5, 6},
+        )
+
+
+def _render_exports_section(
+    client: ConsoleBackendClient, *, env_name: str, can_operate: bool, locale: str,
+) -> None:
+    title = _label("exports_title", locale)
+    expanded = bool(st.session_state.pop("api_monitor_expand_exports", False))
+    with st.expander(title, expanded=expanded):
+        resp = client.request("GET", "/api/v1/console/table-api/exports", params={"env": env_name})
+        if resp.status_code != 200:
+            render_notice_strip(_label("errors_unavailable", locale), icon="activity")
+            return
+        payload = resp.json()
+        exports = payload.get("exports", []) if isinstance(payload, dict) else payload
+        if not exports:
+            render_notice_strip(_label("exports_empty", locale), icon="activity")
+            return
+        render_editorial_table(
+            [
+                translate("operations.export_col_id", locale=locale),
+                translate("operations.export_col_table", locale=locale),
+                translate("operations.export_col_status", locale=locale),
+                translate("operations.export_col_caller", locale=locale),
+            ],
+            [
+                [
+                    {"text": str(exp.get("job_id") or ""), "mono": True},
+                    {"text": str(exp.get("table_full_name") or ""), "mono": True},
+                    {"badge": (str(exp.get("status") or ""), "info")},
+                    str(exp.get("caller_email") or ""),
+                ]
+                for exp in exports
+            ],
+            caption=title,
+        )
+        if can_operate:
+            active_jobs = [exp for exp in exports if exp.get("status") in {"queued", "running"}]
+            for exp in active_jobs:
+                jid = str(exp.get("job_id") or "")
+                if st.button(f"{_label('cancel_export', locale)} ({jid})", key=f"api_monitor_cancel_exp_{jid}"):
+                    st.session_state["data_apis_pending_confirm"] = {
+                        "label": f"{translate('operations.cancel_export', locale=locale)} ({jid})",
+                        "method": "POST",
+                        "path": f"/api/v1/console/actions/table-api/exports/{jid}/cancel",
+                        "payload": None,
+                    }
+                    st.rerun()
+
+
 def render_api_monitor(
     client: ConsoleBackendClient, *, env_name: str, env_label: str, locale: str, auto_refresh: bool,
+    can_operate: bool = False,
 ) -> None:
     """Inspect a selected environment and optionally refresh while this page is open."""
     follow = {}
@@ -365,6 +590,7 @@ def render_api_monitor(
         with st.container(key="api_monitor_data"):
             if panel["stale"]:
                 render_notice_strip(_label("stale_activity", locale), icon="clock")
+                _render_request_errors(None, locale=locale, env_name=env_name)
             else:
                 metrics = panel["metrics"]
                 alert_evaluation = metrics.get("alert_evaluation")
@@ -373,10 +599,20 @@ def render_api_monitor(
                 filter_active = st.session_state.get("api_monitor_alert_filter", (None, []))[0] == env_name
                 if filter_active:
                     _render_request_errors(metrics.get("recent_request_errors", []), locale=locale, env_name=env_name)
+                _render_daily_warmup_strip(metrics, locale=locale, can_operate=can_operate)
+                _render_cache_offload(metrics, locale=locale)
+                render_cache_advisor(
+                    client,
+                    env_name=env_name,
+                    metrics=metrics,
+                    can_operate=can_operate,
+                    locale=locale,
+                )
                 if "request_trend" in metrics:
                     _render_trend(metrics["request_trend"], locale=locale)
                 _render_traffic(metrics, locale=locale)
                 _render_worker_activity(panel, locale=locale)
+                _render_exports_section(client, env_name=env_name, can_operate=can_operate, locale=locale)
                 if not filter_active:
                     _render_request_errors(metrics.get("recent_request_errors", []), locale=locale, env_name=env_name)
             _render_history(panel, env_name=env_name, locale=locale)

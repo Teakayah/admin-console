@@ -2,23 +2,26 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
+import httpx
 import streamlit as st
 from platform_ui.chrome import (
+    format_brand_title,
     render_footer,
     render_header,
     render_signin_hero,
     render_signin_view,
 )
 from platform_ui.components import render_section_header
-from platform_ui.icons import FAVICON_PATH
+from platform_ui.icons import get_favicon_data_uri
 from platform_ui.theme import DEFAULT_BRAND_PROFILE, get_theme_mode, inject_theme_css, normalize_brand_profile
 
 from src.config import get_environment, get_redirect_uri, load_environments_registry
-from src.ui.api_monitor import render_api_monitor, render_api_monitor_controls
+from src.ui.api_monitor import render_api_monitor_controls
 from src.ui.audit import render_audit_panel
 from src.ui.branding import render_branding_panel
 from src.ui.client import (
@@ -27,11 +30,26 @@ from src.ui.client import (
     build_theme_preferences,
     translate,
 )
+from src.ui.data_apis import render_data_apis_hub
 from src.ui.governance import render_governance_panel
 from src.ui.operations import render_operations_panel
 from src.ui.overview import render_overview_panel
 
 logger = logging.getLogger(__name__)
+
+
+def _monitor_link_params() -> dict[str, str]:
+    if st.query_params.get("view") == "api_monitor":
+        params = {"view": "api_monitor"}
+    elif st.query_params.get("notification_view") == "api_monitor":
+        params = {"notification_view": "api_monitor"}
+    else:
+        return {}
+    for key, max_length in (("env", 64), ("correlation_id", 128)):
+        value = st.query_params.get(key, "")
+        if 0 < len(value) <= max_length and re.fullmatch(r"[A-Za-z0-9._-]+", value):
+            params[key] = value
+    return params
 
 
 def _default_environment_name() -> str:
@@ -57,7 +75,11 @@ def _get_backend_client() -> ConsoleBackendClient:
 
 
 def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[str, Any]:
-    api_brand = client.get_active_brand(env_name)
+    try:
+        api_brand = client.get_active_brand(env_name)
+    except httpx.HTTPError as exc:
+        logger.warning("Could not retrieve active branding (%s)", type(exc).__name__)
+        api_brand = {}
     if api_brand and "light_tokens" in api_brand:
         return normalize_brand_profile(api_brand)
     brand_client = st.session_state.get(f"_ac_brand_client_{env_name}")
@@ -67,11 +89,15 @@ def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[
     return normalize_brand_profile(brand_client.get_active_profile() or DEFAULT_BRAND_PROFILE)
 
 
+def _render_console_unavailable(locale: str) -> None:
+    st.error(translate("app.service_unavailable", locale=locale))
+    st.button(translate("app.retry", locale=locale), key="ac_retry_connection", type="primary")
+
+
 def main() -> None:
-    icon_arg = str(FAVICON_PATH) if FAVICON_PATH.exists() else None
     st.set_page_config(
         page_title="Internal Admin Console",
-        page_icon=icon_arg,
+        page_icon=get_favicon_data_uri(),
         layout="wide",
         initial_sidebar_state="collapsed",
     )
@@ -86,8 +112,15 @@ def main() -> None:
     locale: str = st.session_state["ac_locale"]
     env_name: str = st.session_state["ac_env"]
     client = _get_backend_client()
+    monitor_link = _monitor_link_params()
 
-    session_status = client.get_session_status()
+    try:
+        session_status = client.get_session_status()
+    except httpx.HTTPError as exc:
+        logger.warning("Could not retrieve console session (%s)", type(exc).__name__)
+        inject_theme_css(DEFAULT_BRAND_PROFILE, theme_mode=get_theme_mode())
+        _render_console_unavailable(locale)
+        return
     user: dict[str, Any] | None = session_status.get("user")
     theme_prefs = (
         build_theme_preferences(str(user["oid"]))
@@ -96,6 +129,7 @@ def main() -> None:
     )
 
     brand_profile = _resolve_brand_profile(client, env_name)
+    app_title = format_brand_title(translate("app.title", locale=locale), brand_profile)
     theme_mode = get_theme_mode(brand_profile["default_theme_mode"], preferences=theme_prefs)
     inject_theme_css(
         brand_profile, theme_mode=theme_mode,
@@ -104,13 +138,13 @@ def main() -> None:
 
     if not user:
         header_state = render_header(
-            app_title=translate("app.title", locale=locale),
+            app_title=app_title,
             brand_profile=brand_profile,
             brand_badge="OPS",
             locale=locale,
             theme_mode=theme_mode,
             theme_preferences=theme_prefs,
-            page_title=translate("app.title", locale=locale),
+            page_title=app_title,
             inject_observer=True,
         )
         if header_state["locale"] != locale or header_state["theme_mode"] != theme_mode:
@@ -121,7 +155,7 @@ def main() -> None:
         with intro:
             render_signin_hero(
                 brand_profile,
-                title=translate("app.title", locale=locale),
+                title=app_title,
                 eyebrow=translate("auth.eyebrow", locale=locale),
                 headline=translate("auth.headline", locale=locale),
                 subcopy=translate("auth.subcopy", locale=locale),
@@ -133,6 +167,9 @@ def main() -> None:
 
         redirect = urlsplit(get_redirect_uri())
         auth_url = f"{redirect.scheme}://{redirect.netloc}/api/v1/auth/login" if session_status.get("entra_configured") else None
+        if auth_url and monitor_link:
+            return_to = f"/?{urlencode(monitor_link)}"
+            auth_url = f"{auth_url}?{urlencode({'return_to': return_to})}"
         personas = client.list_mock_personas() if session_status.get("mock_auth_enabled") else []
         persona_items = [
             {
@@ -170,24 +207,24 @@ def main() -> None:
 
     nav_tabs = [
         ("overview", translate("nav.overview", locale=locale)),
-        ("api_monitor", translate("nav.api_monitor", locale=locale)),
+        ("data_apis", translate("nav.data_apis", locale=locale)),
         ("operations", translate("nav.operations", locale=locale)),
         ("branding", translate("nav.branding", locale=locale)),
-        ("governance", translate("nav.governance", locale=locale)),
+        ("access_requests", translate("nav.access_requests", locale=locale)),
         ("audit", translate("nav.audit", locale=locale)),
     ]
     nav_icons = {
         "overview": "activity",
-        "api_monitor": "barChart",
+        "data_apis": "table",
         "operations": "refresh",
         "branding": "tag",
-        "governance": "shield",
+        "access_requests": "shield",
         "audit": "book",
     }
 
     active_tab_id = st.session_state["ac_tab"]
     header_state = render_header(
-        app_title=translate("app.title", locale=locale),
+        app_title=app_title,
         brand_profile=brand_profile,
         brand_badge="OPS",
         nav_tabs=nav_tabs,
@@ -199,7 +236,7 @@ def main() -> None:
         theme_preferences=theme_prefs,
         user_email=str(user.get("email") or ""),
         user_role=role_label,
-        page_title=f"{translate(f'{active_tab_id}.title', locale=locale)} — {translate('app.title', locale=locale)}",
+        page_title=f"{translate(f'{active_tab_id}.title', locale=locale)} — {app_title}",
         inject_observer=True,
     )
 
@@ -208,6 +245,10 @@ def main() -> None:
         st.session_state.pop("ops_pending_confirm", None)
         st.session_state.pop("brand_pending_confirm", None)
         st.session_state.pop("gov_pending_confirm", None)
+        st.session_state.pop("data_apis_pending_confirm", None)
+        st.session_state.pop("data_apis_subtab", None)
+        st.session_state.pop("data_apis_subtab_picker", None)
+        st.session_state.pop("data_apis_last_published", None)
         st.session_state.pop("api_monitor_checks", None)
         st.session_state.pop("api_monitor_alert_filter", None)
         st.rerun()
@@ -220,16 +261,28 @@ def main() -> None:
         st.session_state["ac_tab"] = header_state["tab"]
         st.rerun()
 
-    environments = client.list_environments()
+    try:
+        environments = client.list_environments()
+    except httpx.HTTPError as exc:
+        logger.warning("Could not retrieve console environments (%s)", type(exc).__name__)
+        _render_console_unavailable(locale)
+        return
     env_by_name = {e["name"]: e for e in environments}
-    if st.query_params.get("notification_view") == "api_monitor":
-        target_env = st.query_params.get("env")
+    if monitor_link:
+        target_env = monitor_link.get("env")
         if target_env in env_by_name and env_by_name[target_env]["can_view"]:
+            switching_env = target_env != st.session_state["ac_env"]
+            if switching_env:
+                st.session_state.pop("ac_env_selector", None)
             st.session_state["ac_env"] = target_env
-            st.session_state["ac_tab"] = "api_monitor"
+            st.session_state["ac_tab"] = "data_apis"
+            st.session_state["data_apis_subtab_override"] = "monitoring"
+            if "view" in monitor_link or switching_env:
+                st.session_state.pop("api_monitor_alert_filter", None)
+                st.session_state["api_monitor_error_search"] = monitor_link.get("correlation_id", "")
         st.query_params.from_dict({
             key: st.query_params.get_all(key)
-            for key in st.query_params if key not in {"notification_view", "env"}
+            for key in st.query_params if key not in {"view", "notification_view", "env", "correlation_id"}
         })
         st.rerun()
     env_names = list(env_by_name.keys()) or ["development"]
@@ -238,10 +291,17 @@ def main() -> None:
         st.session_state["ac_env"] = env_name
 
     active_tab = st.session_state["ac_tab"]
+    if active_tab == "api_monitor":
+        active_tab = "data_apis"
+        st.session_state["ac_tab"] = "data_apis"
+        st.session_state["data_apis_subtab_override"] = "monitoring"
+    elif active_tab == "governance":
+        active_tab = "access_requests"
+        st.session_state["ac_tab"] = "access_requests"
     active_env_meta = env_by_name.get(env_name, {})
     env_label = str(active_env_meta.get("label_fr" if locale == "fr" else "label_en", env_name))
     title = translate(f"{active_tab}.title", locale=locale)
-    if active_tab == "api_monitor":
+    if active_tab == "data_apis":
         render_section_header(title, level=1)
     else:
         st.title(title, anchor=False)
@@ -260,10 +320,11 @@ def main() -> None:
         )
         if chosen_env != env_name:
             st.session_state["ac_env"] = chosen_env
+            st.session_state.pop("api_monitor_error_search", None)
             st.rerun()
         if active_tab == "overview":
             st.button(translate("overview.refresh", locale=locale), key="overview_refresh_btn")
-        elif active_tab == "api_monitor":
+        elif active_tab == "data_apis":
             auto_refresh = render_api_monitor_controls(
                 locale=locale, docs_url=active_env_meta.get("diagnostics_links", {}).get("table_api_docs"),
             )
@@ -273,8 +334,18 @@ def main() -> None:
 
     if active_tab == "overview":
         render_overview_panel(client, env_name=env_name, env_label=env_label, locale=locale)
-    elif active_tab == "api_monitor":
-        render_api_monitor(client, env_name=env_name, env_label=env_label, locale=locale, auto_refresh=auto_refresh)
+    elif active_tab == "data_apis":
+        render_data_apis_hub(
+            client,
+            env_name=env_name,
+            env_label=env_label,
+            can_approve_access=bool(active_env_meta.get("can_approve_access")),
+            can_operate=bool(active_env_meta.get("can_operate")),
+            primary_role=primary_role,
+            docs_url=active_env_meta.get("diagnostics_links", {}).get("table_api_docs"),
+            auto_refresh=auto_refresh,
+            locale=locale,
+        )
     elif active_tab == "operations":
         render_operations_panel(
             client,
@@ -292,7 +363,7 @@ def main() -> None:
             primary_role=primary_role,
             locale=locale,
         )
-    elif active_tab == "governance":
+    elif active_tab == "access_requests":
         render_governance_panel(
             client,
             env_name=env_name,

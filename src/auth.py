@@ -256,23 +256,56 @@ def _extract_roles_from_claims(claims: dict) -> tuple[list[ConsoleRole], list[st
     return resolved, sorted(group_set)
 
 
+def _resolve_mock_jwt_user(token: str) -> AuthenticatedUser | None:
+    """Resolve a dev mock persona token when mock auth is enabled."""
+    if not is_mock_auth_enabled():
+        return None
+    persona = resolve_mock_persona(token)
+    if persona is None:
+        return None
+    return AuthenticatedUser(
+        oid=f"oid-{persona['id']}",
+        email=persona["email"],
+        name=persona["name"],
+        roles=list(persona["roles"]),
+        groups=list(persona["groups"]),
+        raw_token=token,
+        auth_via="bearer",
+        auth_mode="mock",
+    )
+
+
+async def _decode_with_validator(validator: Any, token: str) -> Any:
+    """Validate JWT using custom HTTPX factory if configured."""
+    custom_factory = get_custom_client_factory()
+    try:
+        if custom_factory is not None:
+            async with get_async_client(timeout=5.0) as client:
+                validator._http_client = client
+                try:
+                    return await validator.validate_token(token)
+                finally:
+                    validator._http_client = None
+        return await validator.validate_token(token)
+    except IdentityProviderUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Identity provider keys unavailable.",
+        ) from exc
+    except (AuthError, AuthorizationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+        ) from exc
+
+
 async def validate_jwt_token(
     token: str, *, expected_nonce: Optional[str] = None
 ) -> AuthenticatedUser:
     """Validate an Entra ID RS256 JWT via ``EntraJWTValidator`` (or dev mock token)."""
-    if is_mock_auth_enabled():
-        persona = resolve_mock_persona(token)
-        if persona is not None:
-            return AuthenticatedUser(
-                oid=f"oid-{persona['id']}",
-                email=persona["email"],
-                name=persona["name"],
-                roles=list(persona["roles"]),
-                groups=list(persona["groups"]),
-                raw_token=token,
-                auth_via="bearer",
-                auth_mode="mock",
-            )
+    mock_user = _resolve_mock_jwt_user(token)
+    if mock_user is not None:
+        return mock_user
 
     tenant_id = get_tenant_id()
     audience = get_api_audience() or get_client_id()
@@ -283,41 +316,9 @@ async def validate_jwt_token(
         )
 
     valid_audiences = tuple(sorted({a for a in (audience, get_client_id()) if a}))
-    validator = _get_validator(tenant_id, valid_audiences)
-
-    custom_factory = get_custom_client_factory()
-    if custom_factory is not None:
-        async with get_async_client(timeout=5.0) as client:
-            validator._http_client = client
-            try:
-                principal = await validator.validate_token(token)
-            except IdentityProviderUnavailable as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Identity provider keys unavailable.",
-                ) from exc
-            except (AuthError, AuthorizationError) as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail=str(exc),
-                ) from exc
-            finally:
-                validator._http_client = None
-    else:
-        try:
-            principal = await validator.validate_token(token)
-        except IdentityProviderUnavailable as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Identity provider keys unavailable.",
-            ) from exc
-        except (AuthError, AuthorizationError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=str(exc),
-            ) from exc
-
+    principal = await _decode_with_validator(_get_validator(tenant_id, valid_audiences), token)
     claims = principal.raw_claims
+
     if browser_auth() is not None:
         scope = os.getenv("PLATFORM_AUTH_API_SCOPE", "Console.Access")
         if claims.get("tid") != tenant_id or scope not in str(claims.get("scp") or "").split():
@@ -483,6 +484,22 @@ def require_console_role(required_role: ConsoleRole) -> Callable[..., Authentica
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Role '{required_role}' is required for this operation.",
+            )
+        return user
+
+    return _dependency
+
+
+def require_any_console_role(*allowed_roles: ConsoleRole) -> Callable[..., AuthenticatedUser]:
+    """FastAPI dependency enforcing at least one role from ``allowed_roles`` (or ``admin``)."""
+
+    async def _dependency(
+        user: AuthenticatedUser = Depends(get_current_user),
+    ) -> AuthenticatedUser:
+        if not any(user.has_role(role) for role in allowed_roles):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"One of roles {', '.join(allowed_roles)} is required for this operation.",
             )
         return user
 

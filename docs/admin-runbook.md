@@ -28,3 +28,16 @@
 1. Open **Branding Studio** as `brand_administrator` or `admin`.
 2. Verify WCAG 2.1 AA contrast ratios shown live in the editor and via **Preview & Check WCAG Contrast**.
 3. Locate a prior known-good version in **Published profile versions** and click **Restore**, or click **Reset to Editorial Defaults** to revert immediately.
+
+## 6. Publishing & Testing Data APIs (`02 Data APIs`)
+
+1. Open **02 Data APIs → Published APIs** as `access_approver` or `admin`, then open the **Publish Table API Wizard**.
+2. In Step 1, search the catalog table, review inherited Entra ID `SELECT` principals (`BROWSE`-only grants are excluded), and select approved columns (checked columns propagate into Step 2 primary-key and sortable pickers).
+3. In Step 2 & Step 3, choose `query_mode` (`flexible` vs `curated_presets_only`), optional `require_dq_pass`, daily cache tier, and bound Managed Workloads, then submit with confirmation.
+4. Use **Preflight** and the interactive `LIMIT 5` **Try Query** sandbox (backed by `POST /api/v1/console/table-api/datasets/{dataset_id}/try-query` → `POST /api/v1/admin/datasets/{dataset_id}/try-query`) to inspect live sample rows, UC column masks, row filters, `X-Cache`, and `ETag`; every sample run is recorded under `table_api.dataset_try_query` in **Unified Audit Trail**.
+
+## 7. Daily Cache Refresh, DQ-Held Epochs & Drift Remediation
+
+- **DQ-Held Refreshes (`held_dq_failed`)**: Datasets with `require_dq_pass=True` reject daily epoch swaps and retain yesterday's verified `active_epoch` whenever catalog DQ status is missing (`UNKNOWN`) or non-`PASS`. Fix upstream data quality in Databricks/Dictionary, then trigger **Refresh & Warm All** in **02 Data APIs → Cache & Monitoring**.
+- **Warmup Overdue (`warmup_overdue`)**: Triggered when no daily refresh completed within 26 hours; inspect scheduler webhooks or enqueue a manual refresh.
+- **Schema & Permission Drift (`schema_drift_detected`)**: Run **Sync Permissions Now** in **Cache Optimization Advisor** to pull updated `SELECT` principals (with `O(1)` epoch invalidation) or edit `allowed_columns`/`warmup_queries` to drop removed source columns.

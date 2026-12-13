@@ -433,6 +433,56 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
         )
         return {"flushed": True}
 
+    @dict_app.get("/api/v1/admin/catalog/tables")
+    async def dict_catalog_tables(search: str | None = None):
+        items = [
+            {
+                "full_name": "main.finance.grant_awards",
+                "catalog_name": "main",
+                "schema_name": "finance",
+                "table_name": "grant_awards",
+                "description": "Awarded research grants",
+                "steward_email": "finance.steward@research-org.ca",
+                "domain": "Finance",
+                "dq_score": "96",
+                "dq_status": "PASS",
+                "table_type": "MANAGED",
+                "select_principals": ["finance_analysts", "research_analysts"],
+                "select_principal_count": 2,
+                "browse_only_count": 1,
+            }
+        ]
+        if search:
+            items = [i for i in items if search.lower() in i["full_name"].lower()]
+        return items
+
+    @dict_app.get("/api/v1/admin/catalog/tables/{catalog}/{schema}/{table}/permissions")
+    async def dict_catalog_permissions(catalog: str, schema: str, table: str):
+        full_name = f"{catalog}.{schema}.{table}"
+        if full_name != "main.finance.grant_awards":
+            raise HTTPException(status_code=404, detail="Table not found in catalog")
+        return {
+            "full_name": full_name,
+            "catalog_name": catalog,
+            "schema_name": schema,
+            "table_name": table,
+            "description": "Awarded research grants",
+            "steward_email": "finance.steward@research-org.ca",
+            "domain": schema.title(),
+            "dq_score": "96",
+            "dq_status": "PASS",
+            "table_type": "MANAGED",
+            "columns": [
+                {"column_name": "award_id", "data_type": "BIGINT", "description": "Award ID", "pii_hint": None},
+                {"column_name": "amount", "data_type": "DECIMAL(18,2)", "description": "Amount", "pii_hint": None},
+                {"column_name": "pi_email", "data_type": "STRING", "description": "PI email", "pii_hint": "Email"},
+            ],
+            "select_principals": ["finance_analysts", "research_analysts"],
+            "browse_only_principals": ["all_employees_browse"],
+            "browse_only_count": 1,
+            "is_public": False,
+        }
+
     # ---- Table Data API ----
 
     @table_app.get("/api/v1/admin/status")
@@ -448,7 +498,15 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
                  "server_errors": errors, "p95_ms": p95, "p95_overflow": False}
                 for minute, count, errors, rate, p95 in [(57, 12, 2, 16.67, 250), (58, 11, 1, 9.09, 100), (59, 17, 3, 17.65, 500)]
             ]
-            trend = {"request_trend": {"window_minutes": trend_minutes, "series": {"": points, "POST /api/v1/exports": points}}}
+            cache_pts = [
+                {"minute": f"2026-12-01T18:{minute}:00Z", "requests": 15, "hit_rate_pct": rate,
+                 "hit_p95_ms": 12, "miss_p95_ms": 480, "warehouse_queries_avoided": 12}
+                for minute, rate in [(57, 75.0), (58, 82.0), (59, 88.5)]
+            ]
+            trend = {
+                "request_trend": {"window_minutes": trend_minutes, "series": {"": points, "POST /api/v1/exports": points}},
+                "cache_trend": {"window_minutes": trend_minutes, "series": cache_pts},
+            }
         return {
             "service": "table-data-api",
             "environment": state.environment,
@@ -472,6 +530,45 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
                     "method": "POST", "route": "/api/v1/exports", "requests": 23,
                     "server_errors": 2, "throttled": 1, "p95_ms": 250,
                 }],
+                "cache_summary": {
+                    "hit_rate_pct": 85.0,
+                    "hits_total": 34,
+                    "hits_warmed": 24,
+                    "hits_ondemand": 10,
+                    "misses": 6,
+                    "stale_hits": 0,
+                    "bypasses": 1,
+                    "backend_errors": 0,
+                    "coalesced": 2,
+                    "warehouse_queries_avoided": 36,
+                    "warmup_coverage_pct": 70.6,
+                    "hit_p95_ms": 15,
+                    "miss_p95_ms": 480,
+                    "latency_saved_ms": 465,
+                    "total_cached_entries": 12,
+                    "total_cached_bytes": 24576,
+                },
+                "warmup_summary": {
+                    "status": "completed",
+                    "trigger": "daily_etl",
+                    "datasets_processed": 1,
+                    "pages_warmed": 8,
+                    "completed_at": "2026-12-01T06:00:00Z",
+                },
+                "dataset_cache_metrics": [
+                    {
+                        "dataset_id": "main.finance.grant_awards",
+                        "cache_scope": "group_shared",
+                        "cache_ttl_seconds": 86400,
+                        "hit_rate_pct": 85.0,
+                        "hits_total": 34,
+                        "misses": 6,
+                        "hit_p95_ms": 15,
+                        "miss_p95_ms": 480,
+                        "warehouse_queries_avoided": 36,
+                        "active_epoch": 2,
+                    }
+                ],
                 "recent_request_errors": [
                     {"method": "POST", "route": "/api/v1/exports", "status": code,
                      "correlation_id": cid, "checked_at": "2026-12-01T19:00:00Z"}
@@ -562,6 +659,33 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
         state.datasets.append(body)
         return body
 
+    @table_app.put("/api/v1/admin/datasets/{dataset_id}")
+    async def table_dataset_patch(
+        dataset_id: str,
+        request: Request,
+        response: Response,
+        x_target_environment: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        body = await request.json()
+        _check_env_and_record(
+            state,
+            "table_data_api",
+            "dataset_update",
+            dataset_id,
+            x_target_environment,
+            x_correlation_id,
+            idempotency_key,
+            response,
+        )
+        for ds in state.datasets:
+            ds_id = ds.get("dataset_id") or f"{ds.get('catalog')}.{ds.get('schema')}.{ds.get('table')}"
+            if ds_id == dataset_id:
+                ds.update(body)
+                return ds
+        raise HTTPException(status_code=404, detail="Dataset policy not found")
+
     @table_app.get("/api/v1/admin/workloads")
     async def table_workloads():
         return state.workloads
@@ -634,8 +758,8 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
         return {"deleted": workload_id}
 
     @table_app.get("/api/v1/admin/quotas")
-    async def table_quotas_get():
-        return state.quotas
+    async def table_quotas_get(scope: str = "default"):
+        return {**state.quotas, "scope": scope}
 
     @table_app.put("/api/v1/admin/quotas")
     async def table_quotas_put(
@@ -665,6 +789,166 @@ def build_downstream_apps(state: DownstreamSimState) -> tuple[FastAPI, FastAPI, 
             "docs_url": "http://localhost:8090/docs",
             "delegated_scope": "TableData.Read",
             "workload_role": "TableData.Workload.Read",
+        }
+
+    @table_app.post("/api/v1/admin/cache/refresh")
+    async def table_cache_refresh(
+        request: Request,
+        response: Response,
+        x_target_environment: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        body = await request.json() if await request.body() else {}
+        _check_env_and_record(
+            state, "table_data_api", "cache_refresh", "all",
+            x_target_environment, x_correlation_id, idempotency_key, response,
+        )
+        return {"status": "completed", "pages_warmed": 8, "trigger": body.get("trigger", "manual")}
+
+    @table_app.post("/api/v1/admin/datasets/{dataset_id}/cache/warm")
+    async def table_dataset_warm(
+        dataset_id: str,
+        response: Response,
+        x_target_environment: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        _check_env_and_record(
+            state, "table_data_api", "cache_warm", dataset_id,
+            x_target_environment, x_correlation_id, idempotency_key, response,
+        )
+        return {"dataset_id": dataset_id, "status": "completed", "pages_warmed": 2}
+
+    @table_app.post("/api/v1/admin/datasets/{dataset_id}/cache/invalidate")
+    async def table_dataset_invalidate(
+        dataset_id: str,
+        response: Response,
+        x_target_environment: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        _check_env_and_record(
+            state, "table_data_api", "cache_invalidate", dataset_id,
+            x_target_environment, x_correlation_id, idempotency_key, response,
+        )
+        return {"dataset_id": dataset_id, "active_epoch": 3, "invalidated": True}
+
+    @table_app.get("/api/v1/admin/datasets/{dataset_id}/cache/hot-queries")
+    async def table_dataset_hot_queries(dataset_id: str):
+        return [
+            {"shape_id": "shape-na-1", "columns": ["award_id", "amount"], "filters": [], "page_size": 100, "count": 42}
+        ]
+
+    @table_app.post("/api/v1/admin/datasets/{dataset_id}/preflight")
+    async def table_dataset_preflight(
+        dataset_id: str,
+        request: Request,
+        response: Response,
+        x_target_environment: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        _check_env_and_record(
+            state, "table_data_api", "dataset_preflight", dataset_id,
+            x_target_environment, x_correlation_id, idempotency_key, response,
+        )
+        return {
+            "dataset_id": dataset_id,
+            "overall_status": "pass",
+            "ready_to_serve": True,
+            "checked_at": "2026-12-01T00:00:00Z",
+            "checks": [
+                {"name": "policy_approval", "status": "pass", "detail": "Approved"},
+                {"name": "table_and_columns", "status": "pass", "detail": "Verified"},
+                {"name": "entra_permissions", "status": "pass", "detail": "Synced"},
+                {"name": "workload_bindings", "status": "pass", "detail": "Aligned"},
+                {"name": "cache_and_warmup", "status": "pass", "detail": "Valid"},
+                {"name": "dry_run_query", "status": "pass", "detail": "1 sample row"},
+            ],
+        }
+
+    @table_app.post("/api/v1/admin/datasets/{dataset_id}/try-query")
+    async def table_admin_try_query(dataset_id: str, request: Request, response: Response):
+        state.call_counts["table_admin_try_query"] = state.call_counts.get("table_admin_try_query", 0) + 1
+        body = await request.json() if await request.body() else {}
+        cols = body.get("columns") or ["award_id", "amount"]
+        limit = min(5, max(1, int(body.get("page_size") or 5)))
+        response.headers["X-Cache"] = "HIT"
+        response.headers["ETag"] = f'W/"{dataset_id}:e1:mock:abc:o0"'
+        response.headers["X-Data-Freshness"] = "2026-12-01T06:00:00Z"
+        return {
+            "query_id": "q-mock-try-1",
+            "table": dataset_id,
+            "snapshot_id": "snap-1",
+            "columns": cols,
+            "rows": [{c: f"val-{i}-{c}" for c in cols} for i in range(limit)],
+            "row_count": limit,
+            "page_size": limit,
+            "has_more": False,
+            "masked_columns": ["email"] if "email" in cols else [],
+            "applied_row_filters": {"region": ["NA"]},
+        }
+
+    @table_app.post("/api/v1/tables/{catalog}/{schema}/{table}/query")
+    async def table_consumer_query(catalog: str, schema: str, table: str, request: Request, response: Response):
+        body = await request.json() if await request.body() else {}
+        ds_id = f"{catalog}.{schema}.{table}"
+        cols = body.get("columns") or ["award_id", "amount"]
+        limit = min(5, max(1, int(body.get("page_size") or 5)))
+        response.headers["X-Cache"] = "HIT"
+        response.headers["ETag"] = f'W/"{ds_id}:e1:mock:abc:o0"'
+        response.headers["X-Data-Freshness"] = "2026-12-01T06:00:00Z"
+        return {
+            "query_id": "q-mock-try-1",
+            "table": ds_id,
+            "snapshot_id": "snap-1",
+            "columns": cols,
+            "rows": [{c: f"val-{i}-{c}" for c in cols} for i in range(limit)],
+            "row_count": limit,
+            "page_size": limit,
+            "has_more": False,
+            "masked_columns": ["email"] if "email" in cols else [],
+            "applied_row_filters": {"region": ["NA"]},
+        }
+
+    @table_app.post("/api/v1/admin/datasets/sync-permissions")
+    async def table_sync_permissions(
+        request: Request,
+        response: Response,
+        x_target_environment: str | None = Header(default=None),
+        x_correlation_id: str | None = Header(default=None),
+        idempotency_key: str | None = Header(default=None),
+    ):
+        body = await request.json() if await request.body() else {}
+        _check_env_and_record(
+            state, "table_data_api", "sync_permissions", "datasets",
+            x_target_environment, x_correlation_id, idempotency_key, response,
+        )
+        perms_map = body.get("permissions_by_dataset") or {}
+        dry_run = bool(body.get("dry_run", False))
+        changed = 0
+        results = []
+        for ds in state.datasets:
+            ds_id = ds.get("dataset_id") or f"{ds.get('catalog')}.{ds.get('schema')}.{ds.get('table')}"
+            if ds_id not in perms_map:
+                continue
+            next_groups = list(perms_map[ds_id])
+            cur_groups = list(ds.get("allowed_entra_groups") or [])
+            did_change = next_groups != cur_groups
+            if did_change:
+                changed += 1
+                if not dry_run:
+                    ds["allowed_entra_groups"] = next_groups
+            results.append({"dataset_id": ds_id, "changed": did_change, "current_groups": next_groups})
+        return {
+            "synced_at": "2026-12-01T00:00:00Z",
+            "dry_run": dry_run,
+            "datasets_checked": len(results),
+            "datasets_changed": changed,
+            "total_groups_added": 0,
+            "total_groups_removed": 0,
+            "results": results,
         }
 
     return portal_app, dict_app, table_app

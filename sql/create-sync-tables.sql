@@ -8,3 +8,7 @@ CREATE TABLE IF NOT EXISTS console_audit_log (
 CREATE TABLE IF NOT EXISTS ui_theme_preferences (
   id STRING NOT NULL, theme_mode STRING
 ) USING DELTA;
+
+CREATE TABLE IF NOT EXISTS console_client_onboarding (
+  id STRING NOT NULL, environment STRING, created_at STRING, payload_json STRING
+) USING DELTA;

@@ -29,7 +29,7 @@ def resolve_and_validate_target_env(
     env_param: Optional[str],
     header_target_env: Optional[str],
     user: AuthenticatedUser,
-    required_role: ConsoleRole,
+    required_role: ConsoleRole | tuple[ConsoleRole, ...],
 ) -> EnvironmentConfig:
     """Validate ``env`` vs ``X-Target-Environment`` (409) and caller role/env scope (403)."""
     norm_param = (env_param or "").strip().lower() or None
@@ -46,16 +46,18 @@ def resolve_and_validate_target_env(
             detail=f"Unknown or unconfigured target environment '{target_env}'.",
         )
 
-    if not user.has_role(required_role):
+    roles_needed = (required_role,) if isinstance(required_role, str) else tuple(required_role)
+    if not any(user.has_role(role) for role in roles_needed):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Role '{required_role}' is required for this action.",
+            detail=f"Role '{', '.join(roles_needed)}' is required for this action.",
         )
 
-    if not user.can_perform_in_environment(required_role, env_cfg.roles_allowed_for(user.groups)):
+    allowed_in_env = env_cfg.roles_allowed_for(user.groups)
+    if not any(user.can_perform_in_environment(role, allowed_in_env) for role in roles_needed):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Role is not authorized to perform '{required_role}' actions in '{target_env}'.",
+            detail=f"Role is not authorized to perform actions in '{target_env}'.",
         )
     return env_cfg
 
@@ -70,12 +72,143 @@ def _safe_error_detail(resp: httpx.Response) -> Any:
         return resp.text[:300] or f"HTTP {resp.status_code}"
 
 
+def _build_idempotency_payload(
+    method: str,
+    downstream_path: str,
+    payload: Optional[dict[str, Any]],
+    files: dict[str, tuple[str, bytes, str]] | None,
+) -> dict[str, Any]:
+    """Build canonical payload dict hashed for action idempotency."""
+    idemp_payload: dict[str, Any] = {
+        "method": method.upper(),
+        "path": downstream_path,
+        "payload": payload or {},
+    }
+    if files:
+        idemp_payload["files"] = {
+            name: sha256(content).hexdigest() for name, (_, content, _) in files.items()
+        }
+    return idemp_payload
+
+
+def _reserve_action_idempotency(
+    *,
+    store: Any,
+    user_oid: str,
+    scoped_action: str,
+    idempotency_key: Optional[str],
+    idemp_payload: dict[str, Any],
+    correlation_id: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], ActionDispatchResult | None]:
+    """Reserve a Redis NX idempotency slot or return a replayed ``ActionDispatchResult``."""
+    if not idempotency_key:
+        return None, None, None, None
+    idem_redis_key = store.idempotency._redis_key(user_oid, scoped_action, idempotency_key)
+    idem_payload_hash = store.idempotency.compute_payload_hash(idemp_payload)
+    idem_reservation = json.dumps({"payload_hash": idem_payload_hash, "pending": uuid.uuid4().hex})
+    if not store.redis.set(idem_redis_key, idem_reservation, nx=True, ex=store.idempotency.ttl_seconds):
+        cached = store.idempotency.check(
+            actor=user_oid,
+            action=scoped_action,
+            idempotency_key=idempotency_key,
+            payload=idemp_payload,
+        )
+        if cached is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Idempotency reservation changed. Retry the request.",
+            )
+        cached_resp = dict(cached["body"])
+        cached_resp["idempotent_replay"] = True
+        cached_resp["correlation_id"] = correlation_id
+        return None, None, None, ActionDispatchResult(**cached_resp)
+    return idem_redis_key, idem_payload_hash, idem_reservation, None
+
+
+async def _send_downstream_mutation(
+    *,
+    env_cfg: Any,
+    service_key: str,
+    user: AuthenticatedUser,
+    method: str,
+    downstream_path: str,
+    action_name: str,
+    resource_label: str,
+    correlation_id: str,
+    idempotency_key: Optional[str],
+    payload: Optional[dict[str, Any]],
+    files: dict[str, tuple[str, bytes, str]] | None,
+    release_fn: Any,
+) -> httpx.Response:
+    """Attach auth/correlation headers and send a mutating HTTP request downstream."""
+    store = get_store()
+    headers: dict[str, str] = {
+        "X-Correlation-ID": correlation_id,
+        "X-Target-Environment": env_cfg.name,
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    try:
+        token = await downstream_bearer(user, env_cfg, service_key)
+    except Exception:
+        release_fn()
+        raise
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    try:
+        async with get_async_client(
+            base_url=env_cfg.service_url(service_key),
+            timeout=get_downstream_action_timeout(),
+        ) as client:
+            resp = await client.request(
+                method=method.upper(),
+                url=downstream_path,
+                json=payload if not files else None,
+                data=payload if files else None,
+                files=files,
+                headers=headers,
+            )
+    except httpx.HTTPError as exc:
+        release_fn()
+        store.record_audit_event(
+            correlation_id=correlation_id,
+            environment=env_cfg.name,
+            actor_email=user.email,
+            actor_role=user.primary_role,
+            action=action_name,
+            resource=resource_label,
+            outcome="unavailable",
+            details={"downstream_service": service_key, "error": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Downstream service '{service_key}' is unreachable.",
+        ) from exc
+
+    if resp.status_code >= 400:
+        release_fn()
+        outcome = "conflict" if resp.status_code == 409 else "denied" if resp.status_code in (401, 403) else "error"
+        store.record_audit_event(
+            correlation_id=correlation_id,
+            environment=env_cfg.name,
+            actor_email=user.email,
+            actor_role=user.primary_role,
+            action=action_name,
+            resource=resource_label,
+            outcome=outcome,
+            details={"downstream_service": service_key, "status_code": resp.status_code},
+        )
+        raise HTTPException(status_code=resp.status_code, detail=_safe_error_detail(resp))
+    return resp
+
+
 async def dispatch_mutating_action(
     *,
     env_param: Optional[str],
     header_target_env: Optional[str],
     user: AuthenticatedUser,
-    required_role: ConsoleRole,
+    required_role: ConsoleRole | tuple[ConsoleRole, ...],
     service_key: str,
     method: str,
     downstream_path: str,
@@ -94,118 +227,36 @@ async def dispatch_mutating_action(
         required_role=required_role,
     )
     store = get_store()
-    idemp_payload = {
-        "method": method.upper(),
-        "path": downstream_path,
-        "payload": payload or {},
-    }
-    if files:
-        idemp_payload["files"] = {name: sha256(content).hexdigest() for name, (_, content, _) in files.items()}
-    scoped_action = f"{action_name}:{env_cfg.name}"
-
-    idem_redis_key: Optional[str] = None
-    idem_payload_hash: Optional[str] = None
-    idem_reservation: Optional[str] = None
-
-    if idempotency_key:
-        idem_redis_key = store.idempotency._redis_key(user.oid, scoped_action, idempotency_key)
-        idem_payload_hash = store.idempotency.compute_payload_hash(idemp_payload)
-        idem_reservation = json.dumps(
-            {"payload_hash": idem_payload_hash, "pending": uuid.uuid4().hex}
-        )
-        if not store.redis.set(
-            idem_redis_key,
-            idem_reservation,
-            nx=True,
-            ex=store.idempotency.ttl_seconds,
-        ):
-            cached = store.idempotency.check(
-                actor=user.oid,
-                action=scoped_action,
-                idempotency_key=idempotency_key,
-                payload=idemp_payload,
-            )
-            if cached is None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Idempotency reservation changed. Retry the request.",
-                )
-            cached_resp = dict(cached["body"])
-            cached_resp["idempotent_replay"] = True
-            cached_resp["correlation_id"] = correlation_id
-            return ActionDispatchResult(**cached_resp)
+    idemp_payload = _build_idempotency_payload(method, downstream_path, payload, files)
+    idem_key, idem_hash, idem_res, replayed = _reserve_action_idempotency(
+        store=store,
+        user_oid=user.oid,
+        scoped_action=f"{action_name}:{env_cfg.name}",
+        idempotency_key=idempotency_key,
+        idemp_payload=idemp_payload,
+        correlation_id=correlation_id,
+    )
+    if replayed is not None:
+        return replayed
 
     def _release_reservation() -> None:
-        if idem_redis_key and idem_reservation:
-            store.redis.execute_if_value(idem_redis_key, idem_reservation, lambda pipe: pipe.delete(idem_redis_key))
+        if idem_key and idem_res:
+            store.redis.execute_if_value(idem_key, idem_res, lambda pipe: pipe.delete(idem_key))
 
-    base_url = env_cfg.service_url(service_key)
-    headers: dict[str, str] = {
-        "X-Correlation-ID": correlation_id,
-        "X-Target-Environment": env_cfg.name,
-    }
-    if idempotency_key:
-        headers["Idempotency-Key"] = idempotency_key
-    try:
-        token = await downstream_bearer(user, env_cfg, service_key)
-    except Exception:
-        _release_reservation()
-        raise
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    timeout = get_downstream_action_timeout()
-    try:
-        async with get_async_client(base_url=base_url, timeout=timeout) as client:
-            resp = await client.request(
-                method=method.upper(),
-                url=downstream_path,
-                json=payload if not files else None,
-                data=payload if files else None,
-                files=files,
-                headers=headers,
-            )
-    except httpx.HTTPError as exc:
-        _release_reservation()
-        store.record_audit_event(
-            correlation_id=correlation_id,
-            environment=env_cfg.name,
-            actor_email=user.email,
-            actor_role=user.primary_role,
-            action=action_name,
-            resource=resource_label,
-            outcome="unavailable",
-            details={"downstream_service": service_key, "error": type(exc).__name__},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Downstream service '{service_key}' is unreachable.",
-        ) from exc
-
-    if resp.status_code >= 400:
-        _release_reservation()
-        detail = _safe_error_detail(resp)
-        outcome = (
-            "conflict"
-            if resp.status_code == 409
-            else "denied"
-            if resp.status_code in (401, 403)
-            else "error"
-        )
-        store.record_audit_event(
-            correlation_id=correlation_id,
-            environment=env_cfg.name,
-            actor_email=user.email,
-            actor_role=user.primary_role,
-            action=action_name,
-            resource=resource_label,
-            outcome=outcome,
-            details={
-                "downstream_service": service_key,
-                "status_code": resp.status_code,
-            },
-        )
-        raise HTTPException(status_code=resp.status_code, detail=detail)
+    resp = await _send_downstream_mutation(
+        env_cfg=env_cfg,
+        service_key=service_key,
+        user=user,
+        method=method,
+        downstream_path=downstream_path,
+        action_name=action_name,
+        resource_label=resource_label,
+        correlation_id=correlation_id,
+        idempotency_key=idempotency_key,
+        payload=payload,
+        files=files,
+        release_fn=_release_reservation,
+    )
 
     try:
         downstream_data = resp.json() if resp.content else {"status": "ok"}
@@ -220,13 +271,7 @@ async def dispatch_mutating_action(
         action=action_name,
         resource=resource_label,
         outcome="success",
-        details=sanitize_details(
-            {
-                "downstream_service": service_key,
-                "status_code": resp.status_code,
-                "path": downstream_path,
-            }
-        ),
+        details=sanitize_details({"downstream_service": service_key, "status_code": resp.status_code, "path": downstream_path}),
     )
 
     result = ActionDispatchResult(
@@ -240,21 +285,12 @@ async def dispatch_mutating_action(
         downstream_result=downstream_data,
     )
 
-    if idem_redis_key and idem_reservation and idem_payload_hash:
+    if idem_key and idem_res and idem_hash:
         completed = json.dumps(
-            {
-                "payload_hash": idem_payload_hash,
-                "status_code": resp.status_code,
-                "body": result.model_dump(),
-            },
+            {"payload_hash": idem_hash, "status_code": resp.status_code, "body": result.model_dump()},
             default=str,
         )
-        if not store.redis.compare_and_set(
-            idem_redis_key,
-            idem_reservation,
-            completed,
-            ttl_seconds=store.idempotency.ttl_seconds,
-        ):
+        if not store.redis.compare_and_set(idem_key, idem_res, completed, ttl_seconds=store.idempotency.ttl_seconds):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Idempotency reservation expired before the response was saved.",

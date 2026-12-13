@@ -12,10 +12,13 @@ The Internal Admin Console pairs a **Streamlit UI** (`app.py`, `src/ui/*`) built
 2. **Data Dictionary API** (`dictionary_api_url`)
    - `GET /api/v1/admin/status`, `GET /api/v1/admin/audit`
    - `POST /api/v1/admin/sync/trigger`, `POST /api/v1/admin/sync/retry/{job_id}`, `POST /api/v1/admin/groups-cache/flush`
+   - `GET /api/v1/admin/catalog/tables`, `GET /api/v1/admin/catalog/tables/{catalog}/{schema}/{table}/permissions`
 3. **Table Data API** (`table_data_api_url`)
    - `GET /api/v1/admin/status`, `GET /api/v1/admin/audit`
    - `GET /api/v1/admin/exports`, `POST /api/v1/admin/exports/{job_id}/cancel`
-   - `GET/POST/PUT /api/v1/admin/datasets`, `GET/POST/PUT/DELETE /api/v1/admin/workloads`, `GET/PUT /api/v1/admin/quotas`
+   - `GET/POST/PUT /api/v1/admin/datasets`, `POST /api/v1/admin/datasets/{dataset_id}/preflight`, `POST /api/v1/admin/datasets/{dataset_id}/try-query` (proxied via Console `POST /api/v1/console/table-api/datasets/{dataset_id}/try-query` with `TableData.Admin`, capped at `LIMIT 5` and recorded in `console_audit_log` + downstream audit), `POST /api/v1/admin/datasets/sync-permissions`
+   - `POST /api/v1/admin/cache/refresh`, `POST /api/v1/admin/datasets/{dataset_id}/cache/{warm,invalidate}`, `GET /api/v1/admin/datasets/{dataset_id}/cache/hot-queries`
+   - `GET/POST/PUT/DELETE /api/v1/admin/workloads`, `GET/PUT /api/v1/admin/quotas`
    - `GET /api/v1/developer/onboarding`
 
 ## Backend & Storage Modules (`platform-core`)
@@ -32,5 +35,5 @@ The Internal Admin Console pairs a **Streamlit UI** (`app.py`, `src/ui/*`) built
 
 ## Frontend Architecture (`platform-ui` + Streamlit)
 
-- `app.py` & `src/ui/{client,overview,operations,branding,governance,audit}.py`: Bilingual EN/FR Streamlit UI using `platform_ui` (`LocaleCatalog`, `BrandProfileClient`, `inject_theme_css`, `render_header`, `render_footer`, `render_signin_view`, `render_confirmation_modal`, `render_status_card`) and `ThemePreferenceStore`.
+- `app.py`, `src/routers/{actions,actions_branding,actions_governance,actions_table_api_ops,client_onboarding}.py`, & `src/ui/{client,overview,data_apis,data_apis_wizard,data_apis_sandbox,api_monitor,cache_advisor,operations,branding,governance,audit}.py`: Bilingual EN/FR Streamlit UI + scoped BFF actions using `platform_core.table_api_client`, `platform_ui` (`LocaleCatalog`, `BrandProfileClient`, `inject_theme_css`, `render_header`, `render_footer`, `render_signin_view`, `render_confirmation_modal`, `render_status_card`), and `ThemePreferenceStore`. `02 Data APIs` unifies Published APIs, 3-step Publish Wizard (with Step 1 -> Step 2 selected column propagation), Sandbox & Handoff Snippets, Consumers & Quotas, Cache & Monitoring (with Daily Warmup & Cache Optimization Advisor), and Gateway & Onboarding; `05 Access Requests` focuses solely on Data Portal access requests.
 - `locale/en.json` & `locale/fr.json`: Canonical bilingual message catalogs verified for 100% key and placeholder parity via `platform_ui.i18n.assert_locale_parity`.

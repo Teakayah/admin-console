@@ -80,6 +80,13 @@ def _render_service(service: dict[str, Any], *, locale: str) -> None:
             if failure:
                 rows.append((translate("overview.last_failure", locale=locale), str(failure)))
             render_status_details(rows, "admin-service-details")
+            if service_key == "table_data_api" and st.button(
+                translate("overview.open_data_apis", locale=locale),
+                key="overview_open_data_apis_btn",
+            ):
+                st.session_state["ac_tab"] = "data_apis"
+                st.session_state["data_apis_subtab_override"] = "monitoring"
+                st.rerun()
             if stale:
                 if last_healthy:
                     st.caption(translate("status.stale_notice", locale=locale, timestamp=format_status_timestamp(last_healthy, locale=locale)))

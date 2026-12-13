@@ -24,6 +24,6 @@ jobs:
       pytest-args: "tests/ --ignore=tests/test_cross_app_integration.py -q"
       live-redis: true
       platform-common-repository: Teakayah/data-platform-common
-      platform-common-ref: feat/common-platform
+      platform-common-ref: ${{ vars.PLATFORM_COMMON_REF || 'feat/common-platform' }}
     secrets:
       PLATFORM_COMMON_TOKEN: ${{ secrets.PLATFORM_COMMON_TOKEN }}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 
@@ -263,3 +264,113 @@ def test_access_approver_governance_proxies(console_env):
     ob = client.get("/api/v1/console/table-api/onboarding?env=development", headers=hdrs)
     assert ob.status_code == 200
     assert ob.json()["delegated_scope"] == "TableData.Read"
+
+    # Partial dataset patch proxy (e.g., 1-click approve/revoke)
+    ds_patch = client.put(
+        "/api/v1/console/table-api/datasets/main.finance.grant_awards?env=development",
+        json={"approval_status": "revoked"},
+        headers=hdrs,
+    )
+    assert ds_patch.status_code == 200
+    assert ds_patch.json()["downstream_result"]["approval_status"] == "revoked"
+
+    # Scoped quotas GET proxy forwards scope param
+    q_scoped = client.get(
+        "/api/v1/console/table-api/quotas?env=development&scope=wl-1",
+        headers=hdrs,
+    )
+    assert q_scoped.status_code == 200
+    assert q_scoped.json()["scope"] == "wl-1"
+
+    # Dictionary catalog & permissions proxies
+    cat = client.get("/api/v1/console/dictionary/tables?env=development&search=grant", headers=hdrs)
+    assert cat.status_code == 200
+    assert cat.json()[0]["full_name"] == "main.finance.grant_awards"
+
+    perms = client.get(
+        "/api/v1/console/dictionary/tables/main/finance/grant_awards/permissions?env=development",
+        headers=hdrs,
+    )
+    assert perms.status_code == 200
+    assert perms.json()["select_principals"] == ["finance_analysts", "research_analysts"]
+    assert perms.json()["browse_only_count"] == 1
+
+
+def test_governance_ui_renders_table_api_field_names_and_live_onboarding(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from tests.conftest import BASE_DIR
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    monkeypatch.setenv("SNAPSHOT_DB_PATH", str(tmp_path / "gov_ui_ro.duckdb"))
+    monkeypatch.setenv("ENVIRONMENTS_CONFIG", str(BASE_DIR / "environments.example.yaml"))
+
+    def _run_data_apis(subtab: str):
+        from typing import Any
+
+        import streamlit as st
+        from src.ui.data_apis import render_data_apis_hub
+
+        class _Resp:
+            def __init__(self, status_code: int, payload: Any) -> None:
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self) -> Any:
+                return self._payload
+
+        class _FakeClient:
+            def request(self, method: str, path: str, **_kwargs):
+                if path.endswith("/onboarding"):
+                    return _Resp(
+                        200,
+                        {
+                            "service": "table-data-api",
+                            "swagger_ui_url": "http://localhost:8090/docs",
+                            "entra_auth": {
+                                "delegated_scope": "api://table-data/TableData.Read",
+                                "workload_app_role": "TableData.Workload.Read",
+                            },
+                        },
+                    )
+                if path.endswith("/table-api/datasets"):
+                    return _Resp(
+                        200,
+                        [
+                            {
+                                "dataset_id": "prod_catalog.finance.gl_transactions",
+                                "catalog_name": "prod_catalog",
+                                "schema_name": "finance",
+                                "table_name": "gl_transactions",
+                                "classification": "restricted",
+                                "approval_status": "approved",
+                            }
+                        ],
+                    )
+                if path.endswith("/quotas"):
+                    return _Resp(200, {})
+                return _Resp(200, [])
+
+        st.session_state["data_apis_subtab"] = subtab
+        render_data_apis_hub(
+            _FakeClient(),  # type: ignore[arg-type]
+            env_name="development",
+            env_label="Development",
+            can_approve_access=True,
+            can_operate=True,
+            primary_role="access_approver",
+            locale="en",
+        )
+
+    at_pub = AppTest.from_function(_run_data_apis, kwargs={"subtab": "published"}).run()
+    assert not at_pub.exception
+    rendered_html = " ".join(getattr(el, "body", "") or getattr(el, "value", "") for el in at_pub.get("html"))
+    assert "prod_catalog.finance.gl_transactions" in rendered_html
+    assert "None.None.None" not in rendered_html
+    assert "prod_catalog.finance.gl_transactions" in list(at_pub.selectbox[1].options)
+
+    at_gw = AppTest.from_function(_run_data_apis, kwargs={"subtab": "gateway"}).run()
+    assert not at_gw.exception
+    captions = [el.value for el in at_gw.caption]
+    assert any("api://table-data/TableData.Read" in c for c in captions)
+    assert len(at_gw.get("link_button")) == 1

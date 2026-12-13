@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -242,6 +243,68 @@ def full_platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     portal_db_mod.reset_connections()
     dict_admin_mod._ADMIN_AUDIT_EVENTS.clear()
     dict_admin_mod._IDEMPOTENCY_CACHE.clear()
+
+
+def test_client_onboarding_resumes_and_saves_real_table_api_evidence(full_platform):
+    from platform_core.sync_worker import InMemoryWarehouseSink
+
+    from src.store import CLIENT_ONBOARDING_TABLE, DURABLE_TABLES, StateStore, get_store
+
+    console, table_api = full_platform["console"], full_platform["table_api"]
+    base = "/api/v1/console/table-api/client-onboarding"
+    env = {"env": "development"}
+    target = {**_auth("mock-access-approver"), "X-Target-Environment": "development"}
+    write_headers = {**target, "Idempotency-Key": str(uuid4())}
+    columns = ["transaction_id", "amount"]
+    draft = {
+        "client_name": "Finance reporting", "dataset_id": "prod_catalog.finance.gl_transactions",
+        "identity_type": "delegated", "group_id": "finance_analysts", "columns": columns,
+        "allowed_caller_oid": "oid-human-finance", "denied_caller_oid": "oid-human-denied", "query_limit": 2,
+    }
+    assert console.get(base, params=env, headers=_auth("mock-ops-viewer")).status_code == 403
+    saved = console.post(base, params=env, headers=write_headers, json=draft)
+    assert saved.status_code == 201, saved.text
+    onboarding_id = saved.json()["id"]
+    retry = console.post(base, params=env, headers=write_headers, json=draft)
+    assert retry.json()["id"] == onboarding_id
+    listed = console.get(base, params=env, headers=target).json()
+    assert [record["id"] for record in listed] == [onboarding_id]
+
+    def query(token, expected_code):
+        res = table_api.post("/api/v1/tables/prod_catalog/finance/gl_transactions/query", headers=_auth(token),
+                             json={"columns": columns, "page_size": 1})
+        assert res.status_code == expected_code, res.text
+        return res.headers["X-Correlation-ID"]
+
+    allowed = query("mock-human-finance", 200)
+    denied = query("mock-human-denied", 403)
+    proof = {"allowed_correlation_id": allowed, "denied_correlation_id": denied}
+    verify_path = f"{base}/{onboarding_id}/verify"
+    wrong_env = console.post(verify_path, params={"env": "staging"}, headers=target, json=proof)
+    assert wrong_env.status_code == 409
+    unrelated = console.post(verify_path, params=env, headers=target,
+                             json={**proof, "denied_correlation_id": "not-a-recorded-request"})
+    assert unrelated.json()["verified"] is False, unrelated.text
+    assert "verification" not in console.get(base, params=env, headers=target).json()[0]
+    verified = console.post(verify_path, params=env, headers=target, json=proof)
+    assert verified.json()["verified"] is True, verified.text
+    assert verified.json()["denied"]["stage"] == "dataset_access"
+
+    store = get_store()
+    worker = store.create_sync_worker(sink=InMemoryWarehouseSink())
+    drained = worker.drain_once(count=50)
+    assert drained.acked == 2
+    assert drained.dlq == 0
+    snapshot = worker.rebuild_ro_snapshot(store.snapshot_path, DURABLE_TABLES, duckdb_manager=store.db_manager)
+    assert snapshot.pruned_counts[CLIENT_ONBOARDING_TABLE] == 1
+    fresh = StateStore(redis_client=InMemoryRedisClient(), snapshot_path=store.snapshot_path)
+    try:
+        records = fresh.read_client_onboarding("development")
+        assert records[0]["columns"] == columns
+        assert records[0]["verification"]["allowed_correlation_id"] == allowed
+        assert fresh.read_client_onboarding("staging", onboarding_id) == []
+    finally:
+        fresh.close()
 
 
 def test_console_reuses_only_the_admin_portal_demo_session(full_platform, tmp_path, monkeypatch):
@@ -1125,3 +1188,353 @@ def test_cross_app_multi_replica_write_behind_roundtrip(
         dict_rt_2.snapshot.close()
         dict_wb_mod.reset_write_behind_runtime()
         dict_admin_mod.reset_admin_state()
+
+
+def _isolated_src_namespace_e2e(repo_root: Path):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _ctx():
+        saved_modules = {k: v for k, v in sys.modules.items() if k == "src" or k.startswith("src.")}
+        for k in list(saved_modules):
+            del sys.modules[k]
+        repo_str = str(repo_root)
+        sys.path.insert(0, repo_str)
+        captured: dict[str, Any] = {}
+        try:
+            yield captured
+            captured.update({k: v for k, v in sys.modules.items() if k == "src" or k.startswith("src.")})
+        finally:
+            for k in [k for k in list(sys.modules) if k == "src" or k.startswith("src.")]:
+                del sys.modules[k]
+            sys.modules.update(saved_modules)
+            if repo_str in sys.path:
+                sys.path.remove(repo_str)
+
+    return _ctx()
+
+
+class _IsolatedASGIAppE2E:
+    """Wrap a FastAPI ASGI app so ``src.*`` imports inside requests use its own captured namespace."""
+
+    def __init__(self, app: Any, modules_snapshot: dict[str, Any]) -> None:
+        self.app = app
+        self.modules_snapshot = modules_snapshot
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        saved = {k: v for k, v in sys.modules.items() if k == "src" or k.startswith("src.")}
+        for k in list(saved):
+            del sys.modules[k]
+        sys.modules.update(self.modules_snapshot)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.modules_snapshot.update(
+                {k: v for k, v in sys.modules.items() if k == "src" or k.startswith("src.")}
+            )
+            for k in [k for k in list(sys.modules) if k == "src" or k.startswith("src.")]:
+                del sys.modules[k]
+            sys.modules.update(saved)
+
+
+def test_cross_app_catalog_publish_entra_warmup_cache_hit_and_monitor(tmp_path, monkeypatch) -> None:
+    """E2E: Catalog lookup -> Publish API -> Preflight -> Entra enforce -> Warmup -> Cache HIT -> Monitor."""
+    dict_root = REPOS_ROOT / "datadictionnary"
+    table_root = REPOS_ROOT / "table-data-api"
+    if not (dict_root.exists() and table_root.exists()):
+        pytest.skip("Sibling repositories not present in standalone checkout")
+
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    monkeypatch.setenv("DEMO_DATA", "true")
+    monkeypatch.setenv("SNAPSHOT_DB_PATH", str(tmp_path / "admin_cross_app.duckdb"))
+    monkeypatch.setenv("ENVIRONMENTS_CONFIG", str(REPOS_ROOT / "admin-console" / "environments.example.yaml"))
+    reset_store(redis_client=InMemoryRedisClient(), snapshot_path=tmp_path / "admin_cross_app.duckdb")
+    reset_jwks_cache()
+    clear_http_overrides()
+
+    with _isolated_src_namespace_e2e(dict_root) as dict_snap:
+        from src.api.main import app as dict_raw
+        from src.api.routers import admin as dict_admin
+
+        dict_admin.reset_admin_state()
+
+    with _isolated_src_namespace_e2e(table_root) as tda_snap:
+        from src import auth as table_auth
+        from src.config import Settings
+        from src.main import create_app
+        from src.warehouse import SyntheticUnityCatalogExecutor
+
+        orig_groups = table_auth._MOCK_CALLERS["mock-human-finance"]["groups"]
+        table_auth._MOCK_CALLERS["mock-human-finance"]["groups"] = ("finance_analysts", "finance_group")
+
+        settings = Settings(
+            environment="development",
+            enable_mock_auth=True,
+            tenant_id="00000000-0000-0000-0000-000000000000",
+            api_audience="api://table-data-api",
+            entra_pkce_client_id="00000000-0000-0000-0000-000000000001",
+            snapshot_path=str(tmp_path / "tda_cross_app.duckdb"),
+            seed_default_policies=False,
+        )
+        tda_raw = create_app(settings=settings, redis_client=InMemoryRedisClient())
+        wh: SyntheticUnityCatalogExecutor = tda_raw.state.warehouse
+        wh._conn.execute("CREATE SCHEMA IF NOT EXISTS analytics;")
+        wh._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analytics.transactions (
+                transaction_id BIGINT,
+                order_id BIGINT,
+                customer_id BIGINT,
+                amount DOUBLE,
+                type VARCHAR
+            );
+            """
+        )
+        wh._conn.execute("DELETE FROM analytics.transactions;")
+        wh._conn.executemany(
+            "INSERT INTO analytics.transactions VALUES (?, ?, ?, ?, ?)",
+            [(1, 101, 1, 52.50, "DEBIT"), (2, 102, 2, 125.00, "CREDIT"), (3, 103, 3, 210.75, "DEBIT")],
+        )
+        wh._PRIMARY_KEYS["main.analytics.transactions"] = "transaction_id"
+
+        warehouse_execs: list[str] = []
+        orig_execute = wh.execute_query
+
+        async def _counting_execute(**kwargs):
+            warehouse_execs.append(f"{kwargs['catalog']}.{kwargs['schema']}.{kwargs['table']}")
+            return await orig_execute(**kwargs)
+
+        wh.execute_query = _counting_execute  # type: ignore[method-assign]
+        tda_raw.state.store.set_uc_grant("finance_analysts", "main.analytics.transactions")
+        tda_raw.state.store.set_uc_grant("admin_principals", "main.analytics.transactions")
+
+    dict_asgi = _IsolatedASGIAppE2E(dict_raw, dict_snap)
+    tda_asgi = _IsolatedASGIAppE2E(tda_raw, tda_snap)
+    register_service_transport("http://localhost:8080", httpx.ASGITransport(app=dict_asgi))
+    register_service_transport("http://localhost:8090", httpx.ASGITransport(app=tda_asgi))
+
+    admin_hdrs = _auth("mock-admin")
+    try:
+        with TestClient(console_app) as c_client, TestClient(tda_asgi) as q_client:
+            cat_resp = c_client.get(
+                "/api/v1/console/dictionary/tables/main/analytics/transactions/permissions?env=development",
+                headers=admin_hdrs,
+            )
+            assert cat_resp.status_code == 200
+            select_principals = cat_resp.json()["select_principals"]
+            assert select_principals == ["finance_dept_id", "finance_group"]
+            cols = [c["column_name"] for c in cat_resp.json()["columns"]]
+
+            assert c_client.post(
+                "/api/v1/console/table-api/datasets?env=development",
+                headers=admin_hdrs,
+                json={
+                    "catalog": "main",
+                    "schema": "analytics",
+                    "table": "transactions",
+                    "classification": "restricted",
+                    "allowed_columns": cols,
+                    "max_page_size": 100,
+                    "status": "approved",
+                    "approval_status": "approved",
+                    "permission_mode": "catalog_sync",
+                    "allowed_entra_groups": select_principals,
+                    "cache_enabled": True,
+                    "cache_ttl_seconds": 86400,
+                    "cache_scope": "group_shared",
+                    "warmup_enabled": True,
+                    "warmup_max_pages": 1,
+                    "warmup_queries": [
+                        {
+                            "name": "daily_default",
+                            "columns": ["transaction_id", "amount"],
+                            "filters": [],
+                            "page_size": 10,
+                            "max_pages": 1,
+                        }
+                    ],
+                },
+            ).status_code == 200
+
+            pre = c_client.post(
+                "/api/v1/console/table-api/datasets/main.analytics.transactions/preflight?env=development",
+                headers=admin_hdrs,
+                json={"dry_run": True, "catalog_select_principals": select_principals},
+            )
+            assert pre.status_code == 200 and pre.json()["downstream_result"]["ready_to_serve"] is True
+
+            unauth_hdrs = _auth("mock-human-research")
+            auth_hdrs = _auth("mock-human-finance")
+            assert "main.analytics.transactions" not in [
+                d["dataset_id"] for d in q_client.get("/api/v1/tables", headers=unauth_hdrs).json()
+            ]
+            assert q_client.post(
+                "/api/v1/tables/main/analytics/transactions/query",
+                headers=unauth_hdrs,
+                json={"columns": ["transaction_id", "amount"], "page_size": 10},
+            ).status_code == 403
+            assert len(warehouse_execs) == 0
+
+            refresh = c_client.post(
+                "/api/v1/console/table-api/cache/refresh?env=development",
+                headers=admin_hdrs,
+                json={"trigger": "daily_etl", "async_mode": False},
+            )
+            assert refresh.status_code == 200 and refresh.json()["downstream_result"]["pages_warmed"] >= 1
+            execs_after_warmup = len(warehouse_execs)
+            assert execs_after_warmup == 1
+
+            hit = q_client.post(
+                "/api/v1/tables/main/analytics/transactions/query",
+                headers=auth_hdrs,
+                json={"columns": ["transaction_id", "amount"], "page_size": 10},
+            )
+            assert hit.status_code == 200 and hit.headers["X-Cache"] == "HIT"
+            assert len(warehouse_execs) == execs_after_warmup
+
+            st_resp = c_client.get("/api/v1/console/table-api/status?env=development", headers=admin_hdrs)
+            assert st_resp.status_code == 200
+            metrics_body = st_resp.json()["metrics"]
+            assert metrics_body["cache_summary"]["hits_warmed"] == 1
+            assert metrics_body["cache_summary"]["hit_rate_pct"] == 100.0
+            ds_metrics = {item["dataset_id"]: item for item in metrics_body["dataset_cache_metrics"]}
+            assert ds_metrics["main.analytics.transactions"]["hits_warmed"] == 1
+    finally:
+        with _isolated_src_namespace_e2e(table_root):
+            from src import auth as table_auth_cleanup
+
+            table_auth_cleanup._MOCK_CALLERS["mock-human-finance"]["groups"] = orig_groups
+        clear_http_overrides()
+        reset_store()
+        reset_jwks_cache()
+
+
+def test_e2e_curated_etag_try_query_and_self_service_publication(tmp_path, monkeypatch):
+    """End-to-end v1.1 flow across self-service publication request, Steward curation approval, Try Query, and ETag/304."""
+    table_root = str(TABLE_API_REPO)
+    clear_http_overrides()
+    reset_store()
+    reset_jwks_cache()
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
+    monkeypatch.setenv("ENVIRONMENTS_CONFIG", str(REPOS_ROOT / "admin-console" / "environments.example.yaml"))
+    reset_store(redis_client=InMemoryRedisClient(), snapshot_path=tmp_path / "console_curated_e2e.duckdb")
+    reset_jwks_cache()
+    clear_http_overrides()
+
+    with _isolated_src_namespace_e2e(table_root) as tda_snap:
+        from src import auth as table_auth
+        from src.config import Settings
+        from src.main import create_app
+        from platform_core.redis_client import InMemoryRedisClient as TdaRedisClient
+        from src.warehouse import SyntheticUnityCatalogExecutor
+
+        orig_groups = list(table_auth._MOCK_CALLERS["mock-human-finance"]["groups"])
+        table_auth._MOCK_CALLERS["mock-human-finance"]["groups"] = ["finance_group"]
+        settings = Settings(
+            environment="development",
+            enable_mock_auth=True,
+            tenant_id="00000000-0000-0000-0000-000000000000",
+            api_audience="api://table-data-api",
+            entra_pkce_client_id="00000000-0000-0000-0000-000000000001",
+            snapshot_path=str(tmp_path / "tda_curated_e2e.duckdb"),
+            seed_default_policies=False,
+        )
+        tda_raw = create_app(settings=settings, redis_client=TdaRedisClient())
+        wh: SyntheticUnityCatalogExecutor = tda_raw.state.warehouse
+        wh._conn.execute("CREATE SCHEMA IF NOT EXISTS analytics;")
+        wh._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analytics.transactions (
+                transaction_id BIGINT,
+                order_id BIGINT,
+                customer_id BIGINT,
+                amount DOUBLE,
+                type VARCHAR
+            );
+            """
+        )
+        wh._conn.execute("DELETE FROM analytics.transactions;")
+        wh._conn.executemany(
+            "INSERT INTO analytics.transactions VALUES (?, ?, ?, ?, ?)",
+            [(1, 101, 1, 52.50, "DEBIT"), (2, 102, 2, 125.00, "CREDIT")],
+        )
+        wh._PRIMARY_KEYS["main.analytics.transactions"] = "transaction_id"
+        tda_raw.state.store.set_uc_grant("finance_analysts", "main.analytics.transactions")
+        tda_raw.state.store.set_uc_grant("admin_principals", "main.analytics.transactions")
+
+    tda_asgi = _IsolatedASGIAppE2E(tda_raw, tda_snap)
+    register_service_transport("http://localhost:8090", httpx.ASGITransport(app=tda_asgi))
+    admin_hdrs = _auth("mock-admin")
+    auth_hdrs = _auth("mock-human-finance")
+
+    try:
+        with TestClient(console_app) as c_client, TestClient(tda_asgi) as q_client:
+            # 1. Consumer submits self-service API publication request -> pending (not yet visible in GET /tables)
+            pub = q_client.post(
+                "/api/v1/tables/publication-requests",
+                headers=auth_hdrs,
+                json={
+                    "catalog": "main",
+                    "schema": "analytics",
+                    "table": "transactions",
+                    "justification": "Self-service API access for treasury scripts",
+                    "requested_columns": ["transaction_id", "amount", "type"],
+                },
+            )
+            assert pub.status_code == 201 and pub.json()["approval_status"] == "pending"
+            assert q_client.get("/api/v1/tables", headers=auth_hdrs).json() == []
+
+            # 2. Steward approves & curates policy via Admin Console BFF (PK + sorting + aggregates + cache)
+            approve = c_client.put(
+                "/api/v1/console/table-api/datasets/main.analytics.transactions?env=development",
+                headers=admin_hdrs,
+                json={
+                    "approval_status": "approved",
+                    "allowed_entra_groups": ["finance_group", "admin_principals"],
+                    "primary_key_column": "transaction_id",
+                    "allow_pk_lookup": True,
+                    "sortable_columns": ["transaction_id", "amount"],
+                    "allow_sorting": True,
+                    "allow_aggregates": True,
+                    "cache_enabled": True,
+                    "cache_scope": "group_shared",
+                    "cache_ttl_seconds": 3600,
+                },
+            )
+            assert approve.status_code == 200
+
+            # 3. Steward verifies with Admin Console LIMIT 5 Try Query sandbox
+            sandbox = c_client.post(
+                "/api/v1/console/table-api/datasets/main.analytics.transactions/try-query?env=development",
+                headers=admin_hdrs,
+                json={"columns": ["transaction_id", "amount"], "page_size": 5},
+            )
+            assert sandbox.status_code == 200
+            assert len(sandbox.json()["rows"]) == 2
+            assert sandbox.json()["x_cache"] == "MISS"
+
+            # 4. Consumer discovers dataset, gets schema/query/PK/agg, and gets 304 Not Modified on ETag match
+            listed = q_client.get("/api/v1/tables", headers=auth_hdrs)
+            assert listed.status_code == 200 and listed.json()[0]["allow_pk_lookup"] is True
+            q_hit = q_client.post(
+                "/api/v1/tables/main/analytics/transactions/query",
+                headers=auth_hdrs,
+                json={"columns": ["amount", "transaction_id"], "page_size": 5},
+            )
+            assert q_hit.status_code == 200 and q_hit.headers["X-Cache"] == "HIT"
+            assert q_client.post(
+                "/api/v1/tables/main/analytics/transactions/query",
+                headers={**auth_hdrs, "If-None-Match": q_hit.headers["ETag"]},
+                json={"columns": ["amount", "transaction_id"], "page_size": 5},
+            ).status_code == 304
+    finally:
+        with _isolated_src_namespace_e2e(table_root):
+            from src import auth as table_auth_cleanup
+
+            table_auth_cleanup._MOCK_CALLERS["mock-human-finance"]["groups"] = orig_groups
+        clear_http_overrides()
+        reset_store()
+        reset_jwks_cache()
+

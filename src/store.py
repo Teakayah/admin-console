@@ -15,7 +15,7 @@ from platform_core.admin import (
     sanitize_audit_details,
 )
 from platform_core.db import ReadOnlyDuckDBManager
-from platform_core.outbox import SnapshotOutOfDate, WriteBehindStore, utc_now_iso
+from platform_core.outbox import WriteBehindStore, run_with_snapshot_reload, utc_now_iso
 from platform_core.preferences import THEME_PREFERENCES_TABLE
 from platform_core.redis_client import (
     InMemoryRedisClient,
@@ -40,7 +40,8 @@ from src.config import (
 )
 
 AUDIT_TABLE_NAME = "console_audit_log"
-DURABLE_TABLES = (AUDIT_TABLE_NAME, THEME_PREFERENCES_TABLE)
+CLIENT_ONBOARDING_TABLE = "console_client_onboarding"
+DURABLE_TABLES = (AUDIT_TABLE_NAME, THEME_PREFERENCES_TABLE, CLIENT_ONBOARDING_TABLE)
 
 
 def sanitize_details(details: Any) -> dict[str, Any]:
@@ -291,20 +292,40 @@ class StateStore:
         return stored.model_dump()
 
     def _read_merged_audit_rows(self) -> list[dict[str, Any]]:
-        for attempt in range(2):
+        def _read() -> list[dict[str, Any]]:
             base_rows, generation = self.db_manager.read_table_with_generation(AUDIT_TABLE_NAME)
-            try:
-                return self.outbox.read_merged(
-                    AUDIT_TABLE_NAME,
-                    base_rows,
-                    "event_id",
-                    snapshot_generation=generation,
-                )
-            except SnapshotOutOfDate:
-                if attempt == 0 and self.reload_snapshot():
-                    continue
-                raise
-        return []
+            return self.outbox.read_merged(
+                AUDIT_TABLE_NAME,
+                base_rows,
+                "event_id",
+                snapshot_generation=generation,
+            )
+
+        return run_with_snapshot_reload(_read, self.reload_snapshot)
+
+    def read_client_onboarding(self, environment: str, onboarding_id: str | None = None) -> list[dict[str, Any]]:
+        def _read():
+            if onboarding_id is None:
+                rows, generation = self.db_manager.read_table_with_generation(CLIENT_ONBOARDING_TABLE)
+            else:
+                rows, generation = self.db_manager.read_row_with_generation(CLIENT_ONBOARDING_TABLE, "id", onboarding_id)
+            return self.outbox.read_merged(
+                CLIENT_ONBOARDING_TABLE, rows, "id", snapshot_generation=generation, pk_value=onboarding_id,
+            )
+
+        return [
+            {**json.loads(row["payload_json"]), "id": row["id"], "created_at": row["created_at"]}
+            for row in run_with_snapshot_reload(_read, self.reload_snapshot) if row["environment"] == environment
+        ]
+
+    def save_client_onboarding(self, environment: str, record: dict[str, Any], *, actor: str) -> None:
+        payload = {key: value for key, value in record.items() if key not in {"id", "created_at"}}
+        self.outbox.write_upsert(
+            CLIENT_ONBOARDING_TABLE, "id",
+            {"id": record["id"], "environment": environment, "created_at": record["created_at"],
+             "payload_json": json.dumps(payload)},
+            actor=actor,
+        )
 
     def list_audit_events(
         self,
@@ -371,7 +392,7 @@ class StateStore:
         table = fields.get("table")
         if table == THEME_PREFERENCES_TABLE:
             return get_environment()
-        if table == AUDIT_TABLE_NAME:
+        if table in {AUDIT_TABLE_NAME, CLIENT_ONBOARDING_TABLE}:
             try:
                 return json.loads(fields.get("payload_json", "{}")).get("environment")
             except (ValueError, AttributeError):

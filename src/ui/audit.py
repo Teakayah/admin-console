@@ -14,6 +14,14 @@ def render_audit_panel(
 ) -> None:
     """Render Unified Audit Trail search across Admin Console and all 3 downstream services."""
     st.caption(translate("audit.subtitle", locale=locale))
+    prefill = st.session_state.pop("audit_prefill", None)
+    if isinstance(prefill, dict):
+        if prefill.get("service") is not None:
+            st.session_state["audit_filter_service"] = str(prefill["service"])
+        if prefill.get("action") is not None:
+            st.session_state["audit_filter_action"] = str(prefill["action"])
+        if prefill.get("correlation_id") is not None:
+            st.session_state["audit_filter_corr"] = str(prefill["correlation_id"])
 
     f1, f2, f3, f4, f5 = st.columns(5)
     with f1:

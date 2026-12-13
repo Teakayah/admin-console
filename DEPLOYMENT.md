@@ -24,7 +24,8 @@ docker buildx build --load --build-context platform_common=../data-platform-comm
 - Put the environment registry in the `admin-console-environments` ConfigMap with key `environments.yaml`. Use HTTPS upstream origins and per-service delegated scopes with the [registry format](environments.example.yaml). Configure the API's `ADMIN_GROUPS` and `ROLE_GROUPS_*` environment variables with the Entra group IDs, and use the registry's role allowlists to limit actions by environment.
 - Provision TLS Redis with AOF and durable storage. Create the `redis-auth` Secret with `url` and `password`. Use the `ac:` Redis state prefix and a dedicated instance or ACL scoped to the Console's state and auth keys.
 - Create the `admin-console-secrets` Secret with key `ADMIN_CONSOLE_CLIENT_SECRET`. Create the `admin-console-warehouse-sync` Secret with keys `client-id` and `client-secret`. The Entra secret goes to the API, and the warehouse secret goes to the singleton worker.
-- Provision a Databricks SQL warehouse and dedicated schema. Run [the table DDL](sql/create-sync-tables.sql) with that catalog and schema selected. Grant the sync principal warehouse access, usage of the catalog and schema, and `SELECT` and `MODIFY` on the two state tables.
+- Provision a Databricks SQL warehouse and dedicated schema. Run [the table DDL](sql/create-sync-tables.sql) with that catalog and schema selected. For an existing deployment, rerun the additive DDL before restarting the sync worker to create `console_client_onboarding`. Grant the sync principal warehouse access, usage of the catalog and schema, and `SELECT` and `MODIFY` on the state tables.
+- Set `diagnostics_links.table_api_gateway` to the client-facing HTTPS APIM base URL including the API path, for example `https://api.example.com/table-data`. Set `diagnostics_links.table_api_openapi` to the hosted consumer OpenAPI contract. The onboarding quickstart uses these links for the selected environment.
 - Provide a ReadWriteMany storage class with atomic file replacement support. The API and UI mount the snapshots read-only. The API stays unready in staging or production until the first audit snapshot is published.
 
 Example non-secret values:
@@ -69,3 +70,69 @@ All three workloads use the same image digest. For hosted releases, make the com
 4. Check audit counts and selected correlation IDs before enabling mutations. If reverting after accepting new mutations, reconcile those writes before reopening the legacy system.
 
 The Console worker drains only its own outbox. Inspect or retry dead letters through the Console's Operations panel for the current authorized environment. If an entry refers to an older write revision, the worker leaves it in the dead-letter stream for investigation.
+
+## ETL / Daily Refresh Webhook Integration Guide
+
+When upstream Databricks pipelines finish their daily table reload, invoke Table Data API's Blue/Green pre-warming webhook (`POST /api/v1/admin/cache/refresh`) so approved `group_shared` datasets warm in staging and flip atomically before consumers hit Redis.
+
+### Required Authentication & Headers
+
+- **Entra Token**: Obtain a token with `TableData.Admin` + `service_operator` / `access_approver` / `api_steward` / `admin` role for the target environment.
+- **Headers**:
+  - `Authorization: Bearer <token>`
+  - `X-Target-Environment: <development|staging|production>` (required; mismatches return `409 Conflict`)
+  - `Idempotency-Key: daily-<YYYY-MM-DD>` (prevents duplicate SQL Warehouse warmup runs on pipeline retries)
+
+### Integration Snippets
+
+**Databricks Workflows (Python notebook/job final task):**
+
+```python
+import datetime, httpx
+
+resp = httpx.post(
+    f"{TABLE_DATA_API_INTERNAL_URL}/api/v1/admin/cache/refresh",
+    headers={
+        "Authorization": f"Bearer {entra_admin_token}",
+        "X-Target-Environment": TARGET_ENV,
+        "Idempotency-Key": f"daily-{datetime.date.today().isoformat()}",
+    },
+    json={"trigger": "daily_etl", "async_mode": False},
+    timeout=120.0,
+)
+resp.raise_for_status()
+```
+
+**Azure Data Factory (Web Activity):**
+
+- **URL**: `@{pipeline().parameters.TableDataApiUrl}/api/v1/admin/cache/refresh`
+- **Method**: `POST`
+- **Headers**: `X-Target-Environment = @{pipeline().parameters.TargetEnv}`, `Idempotency-Key = @{concat('daily-', formatDateTime(utcnow(), 'yyyy-MM-dd'))}`
+- **Body**: `{"trigger":"daily_etl","async_mode":true}` (returns `202 Accepted` with `job_id` for worker execution)
+
+**Apache Airflow (`SimpleHttpOperator`):**
+
+```python
+SimpleHttpOperator(
+    task_id="warm_table_data_cache",
+    http_conn_id="table_data_api_internal",
+    endpoint="/api/v1/admin/cache/refresh",
+    method="POST",
+    headers={
+        "Authorization": "Bearer {{ ti.xcom_pull(task_ids='get_entra_token') }}",
+        "X-Target-Environment": "{{ var.value.environment }}",
+        "Idempotency-Key": "daily-{{ ds }}",
+    },
+    data='{"trigger": "daily_etl", "async_mode": false}',
+)
+```
+
+### Troubleshooting Cache & Warmup Alerts
+
+| Alert Code | Symptom & Likely Cause | Remediation |
+|---|---|---|
+| `cache_hit_rate_low` | Hit rate fell below threshold across recent traffic. High filter cardinality, unpinned hot queries, or `cache_scope=caller_private` on a non-RLS table. | Open **02 Data APIs → Cache & Monitoring → Cache Optimization Advisor** and click **Pin Hot Query to Daily Warmup**, or adjust `cache_ttl_seconds` / `cache_scope`. |
+| `cache_backend_bypass` | Redis read/write errors forced queries straight to SQL Warehouse (`X-Cache: BYPASS`). | Check Redis TLS/AOF connectivity and pod memory limits; inspect `ContainerLogV2` in Azure Monitor using `table-data-api/docs/azure-monitor-alerts.kql`. |
+| `warmup_failed` | Daily Blue/Green refresh failed on one or more approved datasets (warehouse timeout, missing UC grant on `admin_principals`, or disallowed column). | Run **Preflight** on affected datasets in **02 Data APIs → Published APIs**, fix blocking columns/grants, then trigger **Refresh & Warm All**. |
+| `warmup_overdue` | Group-shared warmed dataset has not completed a daily refresh in >26h or was held (`held_dq_failed`) because catalog Data Quality status was not `PASS`. | Verify ETL scheduler webhook triggers `POST /api/v1/admin/cache/refresh`, resolve upstream DQ checks if held, and confirm `PERMISSION_SYNC_INTERVAL_SECONDS` worker heartbeats. |
+| `schema_drift_detected` | Background worker detected approved/sortable/PK/warmup columns missing from the upstream Unity Catalog table schema. | Open **02 Data APIs → Cache & Monitoring → Cache Optimization Advisor** and update the dataset policy columns before re-warming. |

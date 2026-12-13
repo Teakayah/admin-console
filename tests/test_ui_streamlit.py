@@ -1,12 +1,15 @@
 """Streamlit AppTest suite covering sign-in, EN/FR, Light/Dark, all 5 panels, confirmation, and RBAC."""
 from __future__ import annotations
 
+from urllib.parse import urlencode
+
 import httpx
 from streamlit.testing.v1 import AppTest
 
 from src.config import BASE_DIR
 from src.http_client import clear_http_overrides, register_service_transport
 from src.store import InMemoryRedisClient, get_store, reset_store
+from src.ui.client import ConsoleBackendClient
 from tests.conftest import DownstreamSimState, build_downstream_apps, seed_dead_letter
 
 
@@ -43,6 +46,43 @@ def _get_button(at: AppTest, key: str):
         if btn.key == key:
             return btn
     raise AssertionError(f"Button with key '{key}' not found.")
+
+
+def test_console_recovers_from_session_and_environment_api_outages(tmp_path, monkeypatch):
+    _setup_streamlit_env(tmp_path, monkeypatch)
+    get_session_status = ConsoleBackendClient.get_session_status
+    list_environments = ConsoleBackendClient.list_environments
+
+    def unavailable(*_args):
+        raise httpx.ConnectError("Connection refused")
+
+    try:
+        monkeypatch.setattr(ConsoleBackendClient, "get_session_status", unavailable)
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
+        assert not at.exception
+        assert "service is unavailable" in at.error[0].value
+        assert not any(button.key and button.key.startswith("platform_persona_") for button in at.button)
+
+        monkeypatch.setattr(ConsoleBackendClient, "get_session_status", get_session_status)
+        _click_button(at, "ac_retry_connection")
+        at.run()
+        assert not at.error
+
+        monkeypatch.setattr(ConsoleBackendClient, "list_environments", unavailable)
+        _click_button(at, "platform_persona_mock-ops-viewer")
+        at.run()
+        assert not at.exception
+        assert "service is unavailable" in at.error[0].value
+        assert not at.title
+
+        monkeypatch.setattr(ConsoleBackendClient, "list_environments", list_environments)
+        _click_button(at, "ac_retry_connection")
+        at.run()
+        assert not at.error
+        assert "Platform health overview" in [title.value for title in at.title]
+    finally:
+        clear_http_overrides()
+        reset_store()
 
 
 def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, monkeypatch):
@@ -90,17 +130,41 @@ def test_streamlit_signin_overview_partial_outage_locale_and_theme(tmp_path, mon
         reset_store()
 
 
+def test_console_theme_uses_the_portal_demo_admin_preference(tmp_path, monkeypatch):
+    from platform_core.preferences import SharedThemePreferences
+
+    _setup_streamlit_env(tmp_path, monkeypatch)
+    try:
+        portal = SharedThemePreferences(
+            get_store().redis, tenant_id="demo-tenant", principal_id="mock-oid-admin", demo=True,
+        )
+        portal.save("dark")
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
+        _click_button(at, "platform_persona_mock-admin")
+        at.run()
+        assert not at.exception
+        assert at.session_state["_platform_theme_mode"] == "dark"
+
+        _click_button(at, "platform_theme_system")
+        at.run()
+        assert not at.exception
+        assert portal.load() == "system"
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
 def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypatch):
     sim = _setup_streamlit_env(tmp_path, monkeypatch)
     try:
         at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
         _click_button(at, "platform_persona_mock-ops-viewer")
         at.run()
-        _click_button(at, "platform_nav_api_monitor")
+        _click_button(at, "overview_open_data_apis_btn")
         at.run()
         assert not at.exception
         html = "\n".join(el.proto.body for el in at.get("html"))
-        assert '<h1 class="platform-section-title">Table Data API monitor</h1>' in html
+        assert "Data APIs Hub" in html or "Data APIs Hub" in "\n".join(el.value for el in at.get("heading"))
         assert at.toggle(key="api_monitor_auto_refresh").value is False
         assert len(at.session_state["api_monitor_checks"]["development"]) == 1
         assert 'class="platform-kpi-strip"' in html
@@ -109,6 +173,7 @@ def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypa
         assert '<div class="platform-eyebrow">Queued exports</div><div class="platform-kpi-value">2</div>' in html
         assert "Oldest waiting · 92 s" in html
         assert '<div class="platform-eyebrow">Failed exports in the last hour</div><div class="platform-kpi-value">4</div>' in html
+        assert "85.0%" in html
         assert 'class="platform-editorial-table"' in html
         assert "/api/v1/exports" in html
         assert "support-42" in html
@@ -151,7 +216,7 @@ def test_api_monitor_trend_filters_and_alert_actions(tmp_path, monkeypatch):
         at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
         _click_button(at, "platform_persona_mock-ops-viewer")
         at.run()
-        _click_button(at, "platform_nav_api_monitor")
+        _click_button(at, "overview_open_data_apis_btn")
         at.run()
         assert sim.call_counts["table_api_trend_15"] == 1
         at.selectbox(key="api_monitor_trend_minutes").select(60).run()
@@ -160,8 +225,8 @@ def test_api_monitor_trend_filters_and_alert_actions(tmp_path, monkeypatch):
         at.selectbox(key="api_monitor_trend_metric").select("error_rate").run()
         assert not at.exception
         assert "5xx rate (%)" in "\n".join(el.proto.body for el in at.get("html"))
-        chart, = at.get("vega_lite_chart")
-        assert chart.proto.datasets[0].name == "api_trend"
+        chart_names = [c.proto.datasets[0].name for c in at.get("vega_lite_chart")]
+        assert "api_trend" in chart_names and "cache_trend" in chart_names
 
         _click_button(at, "platform_lang_fr")
         at.run()
@@ -177,7 +242,8 @@ def test_api_monitor_trend_filters_and_alert_actions(tmp_path, monkeypatch):
         _click_button(at, "api_monitor_export_queue_stalled_exports")
         at.run()
         assert not at.exception
-        assert at.session_state["ac_tab"] == "operations"
+        assert at.session_state["ac_tab"] == "data_apis"
+        assert "exp-001" in "\n".join(el.proto.body for el in at.get("html"))
     finally:
         clear_http_overrides()
         reset_store()
@@ -190,7 +256,8 @@ def test_api_monitor_follow_and_notification_link(tmp_path, monkeypatch):
         at.query_params.update({"notification_view": "api_monitor", "env": "development"})
         _click_button(at, "platform_persona_mock-ops-viewer")
         at.run()
-        assert at.session_state["ac_tab"] == "api_monitor"
+        assert at.session_state["ac_tab"] == "data_apis"
+        assert at.session_state["data_apis_subtab"] == "monitoring"
         assert "notification_view" not in at.query_params
         assert _get_button(at, "api_monitor_follow").label == "Follow this page"
         _click_button(at, "api_monitor_follow")
@@ -203,6 +270,48 @@ def test_api_monitor_follow_and_notification_link(tmp_path, monkeypatch):
         at.run()
         assert _get_button(at, "api_monitor_follow").label == "Follow this page"
         assert all("data-notifications" not in el.proto.body for el in at.get("html"))
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
+def test_api_monitor_support_link_filters_errors_for_the_requested_environment(tmp_path, monkeypatch):
+    _setup_streamlit_env(tmp_path, monkeypatch)
+    try:
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15).run()
+        at.query_params.update({"view": "api_monitor", "env": "not-configured", "correlation_id": "support-503"})
+        _click_button(at, "platform_persona_mock-ops-viewer")
+        at.run()
+        assert at.session_state["ac_tab"] == "overview"
+        assert "view" not in at.query_params
+
+        at.query_params.update({"view": "api_monitor", "env": "development", "correlation_id": "support-42"})
+        at.run()
+        assert not at.exception
+        assert at.session_state["ac_tab"] == "data_apis"
+        assert at.session_state["data_apis_subtab"] == "monitoring"
+        assert at.text_input(key="api_monitor_error_search").value == "support-42"
+        assert "correlation_id" not in at.query_params
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        assert "support-42" in html and "support-503" not in html
+    finally:
+        clear_http_overrides()
+        reset_store()
+
+
+def test_entra_sign_in_retains_the_monitor_link(tmp_path, monkeypatch):
+    _setup_streamlit_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("ADMIN_CONSOLE_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+    monkeypatch.setenv("ADMIN_CONSOLE_CLIENT_ID", "22222222-2222-2222-2222-222222222222")
+    try:
+        at = AppTest.from_file(str(BASE_DIR / "app.py"), default_timeout=15)
+        params = {"view": "api_monitor", "env": "staging", "correlation_id": "support-42"}
+        at.query_params.update({**params, "return_to": "//outside.example"})
+        at.run()
+        assert not at.exception
+        html = "\n".join(el.proto.body for el in at.get("html"))
+        return_to = "/?" + urlencode(params)
+        assert f"/api/v1/auth/login?{urlencode({'return_to': return_to})}" in html
     finally:
         clear_http_overrides()
         reset_store()
@@ -250,15 +359,30 @@ def test_streamlit_operations_confirmation_dlq_branding_governance_audit(tmp_pat
         at.run()
         assert any("WCAG 2.1 AA contrast checks passed" in s.value for s in at.success)
 
-        # 3. Access & API Governance panel -> Approve request
-        _click_button(at, "platform_nav_governance")
+        # 3. Access Requests panel -> Approve request & Data APIs Hub + Wizard
+        _click_button(at, "platform_nav_access_requests")
         at.run()
-        assert "Access & API Governance" in [s.value for s in at.title]
+        assert "Portal Access Requests" in [s.value for s in at.title]
         _click_button(at, "gov_approve_req-1")
         at.run()
         _click_button(at, "gov_confirm_ok")
         at.run()
         assert sim.access_requests[0]["status"] == "approved"
+
+        _click_button(at, "platform_nav_data_apis")
+        at.run()
+        assert not at.exception
+        _click_button(at, "data_apis_wizard_toggle")
+        at.run()
+        assert not at.exception
+        wizard_html = "\n".join(el.proto.body for el in at.get("html"))
+        assert "finance_analysts" in wizard_html and "research_analysts" in wizard_html
+        assert any("BROWSE-only" in c.value for c in at.caption)
+        _click_button(at, "wiz_publish_btn")
+        at.run()
+        _click_button(at, "data_apis_confirm_ok")
+        at.run()
+        assert any("table-data-api" in str(d) or d.get("table") == "grant_awards" for d in sim.datasets)
 
         # 4. Unified Audit Trail panel
         _click_button(at, "platform_nav_audit")
@@ -287,7 +411,11 @@ def test_streamlit_operations_viewer_role_gating(tmp_path, monkeypatch):
         at.run()
         assert any("cannot modify brand profiles" in i.value for i in at.info)
 
-        _click_button(at, "platform_nav_governance")
+        _click_button(at, "platform_nav_access_requests")
+        at.run()
+        assert any("cannot approve access" in i.value for i in at.info)
+
+        _click_button(at, "platform_nav_data_apis")
         at.run()
         assert any("cannot approve access" in i.value for i in at.info)
     finally:

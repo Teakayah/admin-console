@@ -238,8 +238,8 @@ _DEFAULT_ENVIRONMENTS: dict[str, dict[str, Any]] = {
 }
 
 
-def load_environments_registry() -> dict[str, EnvironmentConfig]:
-    """Load and validate the per-environment service registry from ``ENVIRONMENTS_CONFIG``."""
+def _read_environments_yaml() -> dict[str, Any]:
+    """Load raw environment YAML from ``ENVIRONMENTS_CONFIG`` or default fallback."""
     cfg_path_raw = (os.environ.get("ENVIRONMENTS_CONFIG") or "").strip()
     if cfg_path_raw:
         cfg_path = Path(cfg_path_raw)
@@ -247,70 +247,75 @@ def load_environments_registry() -> dict[str, EnvironmentConfig]:
             cfg_path = BASE_DIR / cfg_path
         if not cfg_path.exists():
             raise FileNotFoundError(f"ENVIRONMENTS_CONFIG file not found: {cfg_path}")
-        raw_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
-    else:
-        default_file = BASE_DIR / "environments.example.yaml"
-        if default_file.exists():
-            raw_data = yaml.safe_load(default_file.read_text(encoding="utf-8")) or {}
-        else:
-            raw_data = {"environments": _DEFAULT_ENVIRONMENTS}
+        return yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    default_file = BASE_DIR / "environments.example.yaml"
+    if default_file.exists():
+        return yaml.safe_load(default_file.read_text(encoding="utf-8")) or {}
+    return {"environments": _DEFAULT_ENVIRONMENTS}
 
+
+def _parse_environment_entry(env_name: str, item: Any) -> EnvironmentConfig:
+    """Validate and construct a single ``EnvironmentConfig`` entry."""
+    if not isinstance(item, dict):
+        raise ValueError(f"Environment '{env_name}' must be a mapping.")
+    norm_name = str(env_name).strip().lower()
+    roles = tuple(item.get("allowed_roles") or VALID_ROLES)
+    invalid_roles = [r for r in roles if r not in VALID_ROLES]
+    if invalid_roles:
+        raise ValueError(f"Invalid roles in environment '{norm_name}': {invalid_roles}")
+
+    diag_links = {
+        str(k): _validate_service_url(str(v), f"{norm_name}.diagnostics_links.{k}")
+        for k, v in (item.get("diagnostics_links") or {}).items()
+        if v
+    }
+    role_groups = item.get("role_groups") or {}
+    if not isinstance(role_groups, dict) or any(
+        role not in VALID_ROLES
+        or not isinstance(groups, list)
+        or not all(isinstance(group, str) and group.strip() for group in groups)
+        for role, groups in role_groups.items()
+    ):
+        raise ValueError(f"Invalid environment role groups for '{norm_name}'.")
+
+    delegated_scopes = item.get("delegated_scopes") or {}
+    if not isinstance(delegated_scopes, dict) or any(
+        service not in {"portal", "dictionary_api", "table_data_api"}
+        or not isinstance(scope, str)
+        or not scope.strip()
+        or any(ch.isspace() for ch in scope)
+        for service, scope in delegated_scopes.items()
+    ):
+        raise ValueError(f"Invalid delegated scopes for '{norm_name}'.")
+
+    return EnvironmentConfig(
+        name=norm_name,
+        label_en=str(item.get("label_en") or norm_name.title()),
+        label_fr=str(item.get("label_fr") or norm_name.title()),
+        portal_url=_validate_service_url(str(item["portal_url"]), f"{norm_name}.portal_url"),
+        dictionary_api_url=_validate_service_url(
+            str(item["dictionary_api_url"]), f"{norm_name}.dictionary_api_url"
+        ),
+        table_data_api_url=_validate_service_url(
+            str(item["table_data_api_url"]), f"{norm_name}.table_data_api_url"
+        ),
+        diagnostics_links=diag_links,
+        allowed_roles=roles,
+        role_groups={role: frozenset(groups) for role, groups in role_groups.items()},
+        delegated_scopes=delegated_scopes,
+    )
+
+
+def load_environments_registry() -> dict[str, EnvironmentConfig]:
+    """Load and validate the per-environment service registry from ``ENVIRONMENTS_CONFIG``."""
+    raw_data = _read_environments_yaml()
     envs_dict = raw_data.get("environments")
     if not isinstance(envs_dict, dict) or not envs_dict:
         raise ValueError("Environment registry must contain a non-empty 'environments' mapping.")
-
-    registry: dict[str, EnvironmentConfig] = {}
-    for env_name, item in envs_dict.items():
-        if not isinstance(item, dict):
-            raise ValueError(f"Environment '{env_name}' must be a mapping.")
-        norm_name = str(env_name).strip().lower()
-        roles = tuple(item.get("allowed_roles") or VALID_ROLES)
-        invalid_roles = [r for r in roles if r not in VALID_ROLES]
-        if invalid_roles:
-            raise ValueError(f"Invalid roles in environment '{norm_name}': {invalid_roles}")
-
-        diag_raw = item.get("diagnostics_links") or {}
-        diag_links: dict[str, str] = {}
-        for k, v in diag_raw.items():
-            if v:
-                diag_links[str(k)] = _validate_service_url(
-                    str(v), f"{norm_name}.diagnostics_links.{k}"
-                )
-        role_groups = item.get("role_groups") or {}
-        delegated_scopes = item.get("delegated_scopes") or {}
-        if not isinstance(role_groups, dict) or any(
-            role not in VALID_ROLES
-            or not isinstance(groups, list)
-            or not all(isinstance(group, str) and group.strip() for group in groups)
-            for role, groups in role_groups.items()
-        ):
-            raise ValueError(f"Invalid environment role groups for '{norm_name}'.")
-        if not isinstance(delegated_scopes, dict) or any(
-            service not in {"portal", "dictionary_api", "table_data_api"}
-            or not isinstance(scope, str)
-            or not scope.strip()
-            or any(ch.isspace() for ch in scope)
-            for service, scope in delegated_scopes.items()
-        ):
-            raise ValueError(f"Invalid delegated scopes for '{norm_name}'.")
-
-        registry[norm_name] = EnvironmentConfig(
-            name=norm_name,
-            label_en=str(item.get("label_en") or norm_name.title()),
-            label_fr=str(item.get("label_fr") or norm_name.title()),
-            portal_url=_validate_service_url(str(item["portal_url"]), f"{norm_name}.portal_url"),
-            dictionary_api_url=_validate_service_url(
-                str(item["dictionary_api_url"]), f"{norm_name}.dictionary_api_url"
-            ),
-            table_data_api_url=_validate_service_url(
-                str(item["table_data_api_url"]), f"{norm_name}.table_data_api_url"
-            ),
-            diagnostics_links=diag_links,
-            allowed_roles=roles,
-            role_groups={role: frozenset(groups) for role, groups in role_groups.items()},
-            delegated_scopes=delegated_scopes,
-        )
-    return registry
+    return {
+        str(env_name).strip().lower(): _parse_environment_entry(env_name, item)
+        for env_name, item in envs_dict.items()
+    }
 
 
 def get_environment_config(env_name: str) -> EnvironmentConfig | None:

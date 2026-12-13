@@ -18,129 +18,86 @@ def _extract_error(resp) -> str:
         return f"HTTP {resp.status_code}"
 
 
-def render_governance_panel(
-    client: ConsoleBackendClient,
-    *,
-    env_name: str,
-    can_approve_access: bool,
-    primary_role: str,
-    locale: str = "en",
-) -> None:
-    """Render Access & API Governance panel."""
-    st.caption(translate("governance.subtitle", locale=locale))
-
-    feedback = st.session_state.pop("gov_feedback", None)
-    if feedback:
-        kind, msg = feedback
-        if kind == "success":
-            st.success(msg)
-        else:
-            st.error(msg)
-
-    # Developer onboarding section (available to operations_viewer+)
-    st.header(translate("governance.onboarding_title", locale=locale), anchor=False)
-    ob_resp = client.request("GET", "/api/v1/console/table-api/onboarding", params={"env": env_name})
-    if ob_resp.status_code == 200:
-        ob = ob_resp.json()
-        oc1, oc2, oc3 = st.columns(3)
-        oc1.caption(f"{translate('governance.delegated_scope', locale=locale)}: {ob.get('delegated_scope', 'TableData.Read')}")
-        oc2.caption(f"{translate('governance.workload_role', locale=locale)}: {ob.get('workload_role', 'TableData.Workload.Read')}")
-        if ob.get("docs_url"):
-            with oc3:
-                st.link_button(
-                    translate("governance.open_swagger", locale=locale),
-                    str(ob["docs_url"]),
-                )
-
-    if not can_approve_access:
-        st.info(
-            translate(
-                "governance.read_only_notice",
-                locale=locale,
-                role=translate(f"roles.{primary_role}", locale=locale),
-            )
-        )
-        return
-
+def _handle_gov_confirmation(client: ConsoleBackendClient, *, env_name: str, locale: str) -> None:
     pending = st.session_state.get("gov_pending_confirm")
-    if pending:
-        decision = render_confirmation_modal(
-            title=translate("modal.confirm_title", locale=locale),
-            message=(
-                f"{translate('modal.confirm_env', locale=locale)}: {env_name} | "
-                f"{translate('modal.confirm_action', locale=locale)}: {pending['label']} — "
-                f"{translate('modal.confirm_warning', locale=locale)}"
-            ),
-            locale=locale,
-            key_prefix="gov_confirm",
+    if not pending:
+        return
+    decision = render_confirmation_modal(
+        title=translate("modal.confirm_title", locale=locale),
+        message=(
+            f"{translate('modal.confirm_env', locale=locale)}: {env_name} | "
+            f"{translate('modal.confirm_action', locale=locale)}: {pending['label']} — "
+            f"{translate('modal.confirm_warning', locale=locale)}"
+        ),
+        locale=locale,
+        key_prefix="gov_confirm",
+    )
+    if decision == "confirm":
+        st.session_state.pop("gov_pending_confirm", None)
+        resp = client.request(
+            pending["method"],
+            pending["path"],
+            params={"env": env_name},
+            json_body=pending.get("payload"),
+            target_env=env_name,
+            idempotency_key=str(uuid.uuid4()),
         )
-        if decision == "confirm":
-            st.session_state.pop("gov_pending_confirm", None)
-            resp = client.request(
-                pending["method"],
-                pending["path"],
-                params={"env": env_name},
-                json_body=pending.get("payload"),
-                target_env=env_name,
-                idempotency_key=str(uuid.uuid4()),
+        if resp.status_code >= 400:
+            st.session_state["gov_feedback"] = (
+                "error",
+                translate("governance.action_error", locale=locale, detail=_extract_error(resp)),
             )
-            if resp.status_code >= 400:
-                st.session_state["gov_feedback"] = (
-                    "error",
-                    translate("governance.action_error", locale=locale, detail=_extract_error(resp)),
-                )
-            else:
-                cid = resp.json().get("correlation_id", "")
-                st.session_state["gov_feedback"] = (
-                    "success",
-                    translate("operations.dispatch_success", locale=locale, status="success", cid=cid),
-                )
-            st.rerun()
-        elif decision == "cancel":
-            st.session_state.pop("gov_pending_confirm", None)
-            st.rerun()
+        else:
+            cid = resp.json().get("correlation_id", "")
+            st.session_state["gov_feedback"] = (
+                "success",
+                translate("operations.dispatch_success", locale=locale, status="success", cid=cid),
+            )
+        st.rerun()
+    elif decision == "cancel":
+        st.session_state.pop("gov_pending_confirm", None)
+        st.rerun()
 
+
+def _render_access_requests_section(client: ConsoleBackendClient, *, env_name: str, locale: str) -> None:
     st.divider()
     st.header(translate("governance.requests_title", locale=locale), anchor=False)
     req_resp = client.request("GET", "/api/v1/console/access-requests", params={"env": env_name})
-    if req_resp.status_code == 200:
-        requests_list = req_resp.json()
-        if not requests_list:
-            st.caption(translate("governance.no_requests", locale=locale))
-        else:
-            for item in requests_list:
-                rid = str(item.get("request_id") or "")
-                rc1, rc2, rc3, rc4 = st.columns([3, 3, 2, 3])
-                rc1.text(str(item.get("requester_email") or ""))
-                rc2.text(str(item.get("workspace_name") or item.get("resource") or ""))
-                rc3.text(str(item.get("status") or ""))
-                with rc4:
-                    b_app, b_den = st.columns(2)
-                    with b_app:
-                        if st.button(
-                            translate("governance.approve_btn", locale=locale),
-                            key=f"gov_approve_{rid}",
-                        ):
-                            st.session_state["gov_pending_confirm"] = {
-                                "label": f"{translate('governance.approve_btn', locale=locale)} ({rid})",
-                                "method": "PUT",
-                                "path": f"/api/v1/console/access-requests/{rid}",
-                                "payload": {"status": "approved"},
-                            }
-                            st.rerun()
-                    with b_den:
-                        if st.button(
-                            translate("governance.deny_btn", locale=locale),
-                            key=f"gov_deny_{rid}",
-                        ):
-                            st.session_state["gov_pending_confirm"] = {
-                                "label": f"{translate('governance.deny_btn', locale=locale)} ({rid})",
-                                "method": "PUT",
-                                "path": f"/api/v1/console/access-requests/{rid}",
-                                "payload": {"status": "denied"},
-                            }
-                            st.rerun()
+    if req_resp.status_code != 200:
+        return
+    requests_list = req_resp.json()
+    if not requests_list:
+        st.caption(translate("governance.no_requests", locale=locale))
+        return
+    for item in requests_list:
+        rid = str(item.get("request_id") or "")
+        rc1, rc2, rc3, rc4 = st.columns([3, 3, 2, 3])
+        rc1.text(str(item.get("requester_email") or ""))
+        rc2.text(str(item.get("workspace_name") or item.get("resource") or ""))
+        rc3.text(str(item.get("status") or ""))
+        with rc4:
+            b_app, b_den = st.columns(2)
+            with b_app:
+                if st.button(translate("governance.approve_btn", locale=locale), key=f"gov_approve_{rid}"):
+                    st.session_state["gov_pending_confirm"] = {
+                        "label": f"{translate('governance.approve_btn', locale=locale)} ({rid})",
+                        "method": "PUT",
+                        "path": f"/api/v1/console/access-requests/{rid}",
+                        "payload": {"status": "approved"},
+                    }
+                    st.rerun()
+            with b_den:
+                if st.button(translate("governance.deny_btn", locale=locale), key=f"gov_deny_{rid}"):
+                    st.session_state["gov_pending_confirm"] = {
+                        "label": f"{translate('governance.deny_btn', locale=locale)} ({rid})",
+                        "method": "PUT",
+                        "path": f"/api/v1/console/access-requests/{rid}",
+                        "payload": {"status": "denied"},
+                    }
+                    st.rerun()
 
+
+def _render_dataset_policies_section(client: ConsoleBackendClient, *, env_name: str, locale: str) -> None:
     st.divider()
     st.header(translate("governance.datasets_title", locale=locale), anchor=False)
     ds_resp = client.request("GET", "/api/v1/console/table-api/datasets", params={"env": env_name})
@@ -150,10 +107,11 @@ def render_governance_panel(
             st.caption(translate("governance.no_datasets", locale=locale))
         else:
             for ds in datasets:
-                st.text(
-                    f"{ds.get('catalog')}.{ds.get('schema')}.{ds.get('table')} "
-                    f"[{ds.get('classification', 'internal')}] ({ds.get('status', 'approved')})"
-                )
+                catalog = ds.get("catalog_name") or ds.get("catalog") or ""
+                schema = ds.get("schema_name") or ds.get("schema") or ""
+                table = ds.get("table_name") or ds.get("table") or ""
+                approval = ds.get("approval_status") or ds.get("status") or "pending"
+                st.text(f"{catalog}.{schema}.{table} [{ds.get('classification', 'internal')}] ({approval})")
 
     dc1, dc2, dc3, dc4 = st.columns(4)
     with dc1:
@@ -187,6 +145,8 @@ def render_governance_panel(
         }
         st.rerun()
 
+
+def _render_workloads_and_quotas_section(client: ConsoleBackendClient, *, env_name: str, locale: str) -> None:
     st.divider()
     st.header(translate("governance.workloads_title", locale=locale), anchor=False)
     wl_resp = client.request("GET", "/api/v1/console/table-api/workloads", params={"env": env_name})
@@ -284,3 +244,36 @@ def render_governance_panel(
             },
         }
         st.rerun()
+
+
+def render_governance_panel(
+    client: ConsoleBackendClient,
+    *,
+    env_name: str,
+    can_approve_access: bool,
+    primary_role: str,
+    locale: str = "en",
+) -> None:
+    """Render Portal Access Requests approval panel."""
+    st.caption(translate("access_requests.subtitle", locale=locale, env=env_name))
+
+    feedback = st.session_state.pop("gov_feedback", None)
+    if feedback:
+        kind, msg = feedback
+        if kind == "success":
+            st.success(msg)
+        else:
+            st.error(msg)
+
+    if not can_approve_access:
+        st.info(
+            translate(
+                "governance.read_only_notice",
+                locale=locale,
+                role=translate(f"roles.{primary_role}", locale=locale),
+            )
+        )
+        return
+
+    _handle_gov_confirmation(client, env_name=env_name, locale=locale)
+    _render_access_requests_section(client, env_name=env_name, locale=locale)

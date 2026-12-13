@@ -3,32 +3,15 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from platform_core.middleware import CorrelationIDMiddleware, SecurityHeadersMiddleware
-from starlette.middleware.base import RequestResponseEndpoint
+from platform_core.middleware import register_brand_asset_routes, register_platform_middleware
+from platform_ui.icons import FAVICON_PATH, LOGO_MARK_RAW_SVG
 
 from src.config import get_allowed_origins, validate_startup_config
 from src.platform_auth import browser_auth
 from src.routers import actions, auth_router, health, overview
 from src.store import get_store
-
-
-class ConsoleSecurityHeadersMiddleware(SecurityHeadersMiddleware):
-    """Extend ``platform_core.middleware.SecurityHeadersMiddleware`` with strict referrer/permissions headers."""
-
-    async def dispatch(
-        self,
-        request: Request,
-        call_next: RequestResponseEndpoint,
-    ):
-        response = await super().dispatch(request, call_next)
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault(
-            "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
-        )
-        return response
 
 
 @asynccontextmanager
@@ -50,26 +33,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(CorrelationIDMiddleware)
-app.add_middleware(ConsoleSecurityHeadersMiddleware)
-
-_allowed_origins = get_allowed_origins()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_allowed_origins,
-    allow_credentials=bool(_allowed_origins) and "*" not in _allowed_origins,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=[
-        "Authorization",
-        "Content-Type",
-        "Accept",
-        "X-CSRF-Token",
-        "X-Correlation-ID",
-        "X-Target-Environment",
-        "Idempotency-Key",
-    ],
-    expose_headers=["X-Correlation-ID"],
+register_platform_middleware(
+    app,
+    allowed_origins=get_allowed_origins(),
+    referrer_policy="strict-origin-when-cross-origin",
+    permissions_policy="geolocation=(), microphone=(), camera=()",
 )
+register_brand_asset_routes(app, favicon_path=FAVICON_PATH, logo_svg=LOGO_MARK_RAW_SVG)
 
 app.include_router(health.router)
 app.include_router(auth_router.router)

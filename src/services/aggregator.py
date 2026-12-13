@@ -90,6 +90,122 @@ async def _fetch_readiness(client: httpx.AsyncClient, *, correlation_id: str) ->
     return result
 
 
+def _build_degraded_or_error_panel(
+    *,
+    store: Any,
+    env_cfg: EnvironmentConfig,
+    service_key: str,
+    prior: dict[str, Any] | None,
+    checked_at: str,
+    panel_status: ServiceStatusValue,
+    failure_msg: str,
+    diag_override: str | None,
+    readiness: ReadinessDiagnostic,
+    http_status: int | None,
+    probe_latency_ms: int | None,
+    keep_prior_metrics: bool,
+) -> ServiceStatusPanel:
+    """Persist and return a degraded or unavailable service panel using prior fallback metadata."""
+    last_ok = prior.get("last_successful_at") if prior else None
+    diag_url = _resolve_diag_url(env_cfg, service_key, diag_override)
+    version = prior.get("version", "unknown") if prior else "unknown"
+    git_sha = prior.get("git_sha", "unknown") if prior else "unknown"
+    metrics = prior.get("metrics", {}) if (prior and keep_prior_metrics) else {}
+    store.upsert_health_snapshot(
+        env=env_cfg.name,
+        service=service_key,
+        status=panel_status,
+        version=version,
+        git_sha=git_sha,
+        checked_at=checked_at,
+        last_successful_at=None,
+        last_successful_sync_at=None,
+        last_failure=failure_msg,
+        metrics=metrics,
+        diagnostics_url=diag_url,
+    )
+    return ServiceStatusPanel(
+        service=service_key,
+        environment=env_cfg.name,
+        status=panel_status,
+        version=version,
+        git_sha=git_sha,
+        checked_at=checked_at,
+        last_successful_at=last_ok,
+        last_successful_sync_at=prior.get("last_successful_sync_at") if prior else None,
+        last_failure=failure_msg,
+        stale=True,
+        metrics=metrics,
+        diagnostics_url=diag_url,
+        readiness=readiness,
+        http_status=http_status,
+        probe_latency_ms=probe_latency_ms,
+    )
+
+
+def _record_and_build_healthy_panel(
+    *,
+    store: Any,
+    env_cfg: EnvironmentConfig,
+    service_key: str,
+    prior: dict[str, Any] | None,
+    checked_at: str,
+    payload: dict[str, Any],
+    readiness: ReadinessDiagnostic,
+    http_status: int,
+    probe_latency_ms: int | None,
+    notification_since: datetime | None,
+) -> ServiceStatusPanel:
+    """Normalize a 2xx downstream status payload, persist snapshot, and return panel."""
+    reported = str(payload.get("status") or "healthy").lower()
+    reported_status: ServiceStatusValue = (
+        reported if reported in ("healthy", "degraded", "unavailable") else "degraded"  # type: ignore[assignment]
+    )
+    is_healthy = reported_status == "healthy"
+    last_ok = checked_at if is_healthy else (prior.get("last_successful_at") if prior else None)
+    diag_url = _resolve_diag_url(env_cfg, service_key, payload.get("diagnostics_url"))
+    last_sync = payload.get("last_successful_sync_at")
+    metrics = sanitize_details(payload.get("metrics") or {})
+    events = metrics.pop("notification_events", [])
+    base_metrics = {key: value for key, value in metrics.items() if key != "request_trend"}
+    if notification_since is not None and is_healthy:
+        metrics["notification_events"] = filter_follow_events(events, since=notification_since)
+    version = str(payload.get("version") or "unknown")
+    git_sha = str(payload.get("git_sha") or "unknown")
+    last_failure = payload.get("last_failure")
+
+    store.upsert_health_snapshot(
+        env=env_cfg.name,
+        service=service_key,
+        status=reported_status,
+        version=version,
+        git_sha=git_sha,
+        checked_at=checked_at,
+        last_successful_at=last_ok,
+        last_successful_sync_at=last_sync,
+        last_failure=last_failure,
+        metrics=base_metrics,
+        diagnostics_url=diag_url,
+    )
+    return ServiceStatusPanel(
+        service=service_key,
+        environment=env_cfg.name,
+        status=reported_status,
+        version=version,
+        git_sha=git_sha,
+        checked_at=str(payload.get("checked_at") or checked_at),
+        last_successful_at=last_ok,
+        last_successful_sync_at=last_sync,
+        last_failure=last_failure,
+        stale=not is_healthy,
+        metrics=metrics,
+        diagnostics_url=diag_url,
+        readiness=readiness,
+        http_status=http_status,
+        probe_latency_ms=probe_latency_ms,
+    )
+
+
 async def _fetch_single_status(
     *,
     env_cfg: EnvironmentConfig,
@@ -139,130 +255,50 @@ async def _fetch_single_status(
                 response=resp,
             )
         if resp.status_code >= 400:
-            # Non-5xx client/auth error from downstream -> mark degraded without losing prior healthy time.
-            last_ok = prior.get("last_successful_at") if prior else None
-            diag_url = _resolve_diag_url(env_cfg, service_key, None)
-            failure_msg = f"HTTP {resp.status_code} from status endpoint"
-            store.upsert_health_snapshot(
-                env=env_cfg.name,
-                service=service_key,
-                status="degraded",
-                version=prior.get("version", "unknown") if prior else "unknown",
-                git_sha=prior.get("git_sha", "unknown") if prior else "unknown",
+            return _build_degraded_or_error_panel(
+                store=store,
+                env_cfg=env_cfg,
+                service_key=service_key,
+                prior=prior,
                 checked_at=checked_at,
-                last_successful_at=None,
-                last_successful_sync_at=None,
-                last_failure=failure_msg,
-                metrics={},
-                diagnostics_url=diag_url,
-            )
-            return ServiceStatusPanel(
-                service=service_key,
-                environment=env_cfg.name,
-                status="degraded",
-                version=prior.get("version", "unknown") if prior else "unknown",
-                git_sha=prior.get("git_sha", "unknown") if prior else "unknown",
-                checked_at=checked_at,
-                last_successful_at=last_ok,
-                last_successful_sync_at=prior.get("last_successful_sync_at") if prior else None,
-                last_failure=failure_msg,
-                stale=True,
-                metrics={},
-                diagnostics_url=diag_url,
+                panel_status="degraded",
+                failure_msg=f"HTTP {resp.status_code} from status endpoint",
+                diag_override=None,
                 readiness=readiness,
                 http_status=resp.status_code,
                 probe_latency_ms=probe_latency_ms,
+                keep_prior_metrics=False,
             )
 
-        payload = resp.json()
-        reported_status = str(payload.get("status") or "healthy").lower()
-        if reported_status not in ("healthy", "degraded", "unavailable"):
-            reported_status = "degraded"
-
-        is_healthy = reported_status == "healthy"
-        last_ok = checked_at if is_healthy else (prior.get("last_successful_at") if prior else None)
-        diag_url = _resolve_diag_url(env_cfg, service_key, payload.get("diagnostics_url"))
-        last_sync = payload.get("last_successful_sync_at")
-        metrics = sanitize_details(payload.get("metrics") or {})
-        events = metrics.pop("notification_events", [])
-        base_metrics = {key: value for key, value in metrics.items() if key != "request_trend"}
-        if notification_since is not None and is_healthy:
-            metrics["notification_events"] = filter_follow_events(events, since=notification_since)
-        version = str(payload.get("version") or "unknown")
-        git_sha = str(payload.get("git_sha") or "unknown")
-        last_failure = payload.get("last_failure")
-
-        store.upsert_health_snapshot(
-            env=env_cfg.name,
-            service=service_key,
-            status=reported_status,
-            version=version,
-            git_sha=git_sha,
+        return _record_and_build_healthy_panel(
+            store=store,
+            env_cfg=env_cfg,
+            service_key=service_key,
+            prior=prior,
             checked_at=checked_at,
-            last_successful_at=last_ok,
-            last_successful_sync_at=last_sync,
-            last_failure=last_failure,
-            metrics=base_metrics,
-            diagnostics_url=diag_url,
-        )
-        return ServiceStatusPanel(
-            service=service_key,
-            environment=env_cfg.name,
-            status=reported_status,  # type: ignore[arg-type]
-            version=version,
-            git_sha=git_sha,
-            checked_at=str(payload.get("checked_at") or checked_at),
-            last_successful_at=last_ok,
-            last_successful_sync_at=last_sync,
-            last_failure=last_failure,
-            stale=not is_healthy,
-            metrics=metrics,
-            diagnostics_url=diag_url,
+            payload=resp.json(),
             readiness=readiness,
             http_status=resp.status_code,
             probe_latency_ms=probe_latency_ms,
+            notification_since=notification_since,
         )
 
     except Exception as exc:
-        last_ok = prior.get("last_successful_at") if prior else None
-        diag_url = _resolve_diag_url(
-            env_cfg, service_key, prior.get("diagnostics_url") if prior else None
-        )
         http_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-        err_text = (
-            f"HTTP {http_code}"
-            if http_code
-            else f"{type(exc).__name__}: {str(exc)[:160]}"
-        )
-        store.upsert_health_snapshot(
-            env=env_cfg.name,
-            service=service_key,
-            status="unavailable",
-            version=prior.get("version", "unknown") if prior else "unknown",
-            git_sha=prior.get("git_sha", "unknown") if prior else "unknown",
+        err_text = f"HTTP {http_code}" if http_code else f"{type(exc).__name__}: {str(exc)[:160]}"
+        return _build_degraded_or_error_panel(
+            store=store,
+            env_cfg=env_cfg,
+            service_key=service_key,
+            prior=prior,
             checked_at=checked_at,
-            last_successful_at=None,
-            last_successful_sync_at=None,
-            last_failure=err_text,
-            metrics=prior.get("metrics", {}) if prior else {},
-            diagnostics_url=diag_url,
-        )
-        return ServiceStatusPanel(
-            service=service_key,
-            environment=env_cfg.name,
-            status="unavailable",
-            version=prior.get("version", "unknown") if prior else "unknown",
-            git_sha=prior.get("git_sha", "unknown") if prior else "unknown",
-            checked_at=checked_at,
-            last_successful_at=last_ok,
-            last_successful_sync_at=prior.get("last_successful_sync_at") if prior else None,
-            last_failure=err_text,
-            stale=True,
-            metrics=prior.get("metrics", {}) if prior else {},
-            diagnostics_url=diag_url,
+            panel_status="unavailable",
+            failure_msg=err_text,
+            diag_override=prior.get("diagnostics_url") if prior else None,
             readiness=readiness,
             http_status=http_code,
             probe_latency_ms=probe_latency_ms,
+            keep_prior_metrics=True,
         )
 
 
@@ -384,6 +420,98 @@ async def _fetch_service_audit(
         return service_key, [], type(exc).__name__
 
 
+def _collect_downstream_audit_events(
+    target_services: list[str],
+    downstream_results: list[Any],
+    env_name: str,
+) -> tuple[list[AuditEvent], list[str]]:
+    """Convert raw downstream audit results into normalized ``AuditEvent`` items and unavailable list."""
+    merged: list[AuditEvent] = []
+    unavailable: list[str] = []
+    for svc, res in zip(target_services, downstream_results):
+        if isinstance(res, Exception):
+            unavailable.append(svc)
+            continue
+        svc_key, rows, err = res
+        if err is not None:
+            unavailable.append(svc_key)
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            merged.append(
+                AuditEvent(
+                    event_id=str(row.get("event_id") or ""),
+                    correlation_id=str(row.get("correlation_id") or ""),
+                    service=str(row.get("service") or svc_key),
+                    environment=str(row.get("environment") or env_name),
+                    actor_email=str(row.get("actor_email") or "unknown"),
+                    actor_role=str(row.get("actor_role") or "unknown"),
+                    action=str(row.get("action") or ""),
+                    resource=str(row.get("resource") or ""),
+                    outcome=str(row.get("outcome") or "unknown"),
+                    created_at=str(row.get("created_at") or ""),
+                    details=sanitize_details(row.get("details") or {}),
+                )
+            )
+    return merged, unavailable
+
+
+def _matches_unified_audit_event(
+    ev: AuditEvent,
+    *,
+    filter_correlation_id: Optional[str],
+    service: Optional[str],
+    actor: Optional[str],
+    action: Optional[str],
+    outcome: Optional[str],
+) -> bool:
+    """Return True when ``ev`` passes all active unified audit query filters."""
+    if filter_correlation_id and ev.correlation_id != filter_correlation_id:
+        return False
+    if service and ev.service != service:
+        return False
+    if actor and actor.lower() not in ev.actor_email.lower():
+        return False
+    if action and action.lower() not in ev.action.lower():
+        return False
+    if outcome and ev.outcome.lower() != outcome.lower():
+        return False
+    return True
+
+
+def _deduplicate_and_filter_audit(
+    merged: list[AuditEvent],
+    *,
+    filter_correlation_id: Optional[str],
+    service: Optional[str],
+    actor: Optional[str],
+    action: Optional[str],
+    outcome: Optional[str],
+    limit: int,
+) -> list[AuditEvent]:
+    """Deduplicate, filter, sort newest-first, and cap unified audit events."""
+    filtered: list[AuditEvent] = []
+    seen: set[tuple[str, str]] = set()
+    for ev in merged:
+        key = (ev.service, ev.event_id)
+        if ev.event_id and key in seen:
+            continue
+        if ev.event_id:
+            seen.add(key)
+        if _matches_unified_audit_event(
+            ev,
+            filter_correlation_id=filter_correlation_id,
+            service=service,
+            actor=actor,
+            action=action,
+            outcome=outcome,
+        ):
+            filtered.append(ev)
+    filtered.sort(key=lambda e: e.created_at, reverse=True)
+    return filtered[:limit]
+
+
 async def fetch_unified_audit(
     *,
     env_name: str,
@@ -399,12 +527,11 @@ async def fetch_unified_audit(
     """Aggregate and filter audit events across all 3 services + console dispatch log."""
     env_cfg = _require_env_viewer(env_name, user)
     timeout = get_downstream_status_timeout()
-
     target_services = (
-        [service] if service in DOWNSTREAM_SERVICES else list(DOWNSTREAM_SERVICES)
+        [] if service == "admin-console"
+        else [service] if service in DOWNSTREAM_SERVICES
+        else list(DOWNSTREAM_SERVICES)
     )
-    if service == "admin-console":
-        target_services = []
 
     downstream_results = await asyncio.gather(
         *(
@@ -424,36 +551,9 @@ async def fetch_unified_audit(
         return_exceptions=True,
     )
 
-    merged: list[AuditEvent] = []
-    unavailable: list[str] = []
-
-    for svc, res in zip(target_services, downstream_results):
-        if isinstance(res, Exception):
-            unavailable.append(svc)
-            continue
-        svc_key, rows, err = res
-        if err is not None:
-            unavailable.append(svc_key)
-            continue
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            merged.append(
-                AuditEvent(
-                    event_id=str(row.get("event_id") or ""),
-                    correlation_id=str(row.get("correlation_id") or ""),
-                    service=str(row.get("service") or svc_key),
-                    environment=str(row.get("environment") or env_cfg.name),
-                    actor_email=str(row.get("actor_email") or "unknown"),
-                    actor_role=str(row.get("actor_role") or "unknown"),
-                    action=str(row.get("action") or ""),
-                    resource=str(row.get("resource") or ""),
-                    outcome=str(row.get("outcome") or "unknown"),
-                    created_at=str(row.get("created_at") or ""),
-                    details=sanitize_details(row.get("details") or {}),
-                )
-            )
-
+    merged, unavailable = _collect_downstream_audit_events(
+        target_services, list(downstream_results), env_cfg.name
+    )
     if service is None or service == "admin-console":
         local_rows = get_store().list_audit_events(
             environment=env_cfg.name,
@@ -463,32 +563,17 @@ async def fetch_unified_audit(
             outcome=outcome,
             limit=limit,
         )
-        for row in local_rows:
-            merged.append(AuditEvent(**row))
+        merged.extend(AuditEvent(**row) for row in local_rows)
 
-    # Apply unified filters across both downstream and local events.
-    filtered: list[AuditEvent] = []
-    seen: set[tuple[str, str]] = set()
-    for ev in merged:
-        key = (ev.service, ev.event_id)
-        if ev.event_id and key in seen:
-            continue
-        if ev.event_id:
-            seen.add(key)
-        if filter_correlation_id and ev.correlation_id != filter_correlation_id:
-            continue
-        if service and ev.service != service:
-            continue
-        if actor and actor.lower() not in ev.actor_email.lower():
-            continue
-        if action and action.lower() not in ev.action.lower():
-            continue
-        if outcome and ev.outcome.lower() != outcome.lower():
-            continue
-        filtered.append(ev)
-
-    filtered.sort(key=lambda e: e.created_at, reverse=True)
-    bounded = filtered[:limit]
+    bounded = _deduplicate_and_filter_audit(
+        merged,
+        filter_correlation_id=filter_correlation_id,
+        service=service,
+        actor=actor,
+        action=action,
+        outcome=outcome,
+        limit=limit,
+    )
     return AuditQueryResponse(
         environment=env_cfg.name,
         correlation_id=correlation_id,

@@ -8,12 +8,12 @@ from functools import lru_cache
 from typing import Any, Optional
 
 import httpx
-from platform_core.outbox import SnapshotOutOfDate
-from platform_core.preferences import ThemePreferenceStore
+from platform_core.outbox import run_with_snapshot_reload
+from platform_core.preferences import SharedThemePreferences, ThemePreferences, ThemePreferenceStore
 from platform_ui.i18n import LocaleCatalog
 from platform_ui.theme import BrandProfileClient
 
-from src.config import BASE_DIR, get_environment, get_environment_config, is_mock_auth_enabled
+from src.config import BASE_DIR, get_environment, get_environment_config, get_tenant_id, is_mock_auth_enabled
 from src.store import StateStore, get_store
 
 
@@ -41,22 +41,25 @@ class ConsoleThemePreferences(ThemePreferenceStore):
         self.store = store
 
     def load(self) -> str | None:
-        try:
-            return super().load()
-        except SnapshotOutOfDate:
-            if self.store.reload_snapshot():
-                try:
-                    return super().load()
-                except SnapshotOutOfDate:
-                    return None
-            return None
+        return run_with_snapshot_reload(
+            super().load,
+            self.store.reload_snapshot,
+            on_exhausted=lambda: None,
+        )
 
 
-def build_theme_preferences(principal_id: str) -> Optional[ThemePreferenceStore]:
+def build_theme_preferences(principal_id: str) -> ThemePreferences | None:
     """Return a durable ``ThemePreferenceStore`` keyed by authenticated principal OID."""
     if not principal_id or not principal_id.strip():
         return None
-    return ConsoleThemePreferences(get_store(), principal_id)
+    store = get_store()
+    fallback = ConsoleThemePreferences(store, principal_id)
+    tenant = get_tenant_id()
+    demo = is_mock_auth_enabled()
+    if not tenant and not demo:
+        return fallback
+    theme_id = "mock-oid-admin" if demo and principal_id == "oid-mock-admin" else principal_id
+    return SharedThemePreferences(store.redis, tenant_id=tenant, principal_id=theme_id, demo=demo, fallback=fallback)
 
 
 class ConsoleBackendClient:

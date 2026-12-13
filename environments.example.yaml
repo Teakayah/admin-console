@@ -30,6 +30,8 @@ environments:
       dictionary_api: https://dict-api.staging.internal/health/ready
       table_data_api: https://table-api.staging.internal/health/ready
       table_api_docs: https://table-api.staging.internal/docs
+      table_api_gateway: https://api.staging.internal/table-data
+      table_api_openapi: https://api.staging.internal/contracts/table-data-v1.openapi.json
     allowed_roles:
       - operations_viewer
       - service_operator
@@ -48,6 +50,8 @@ environments:
       dictionary_api: https://dict-api.prod.internal/health/ready
       table_data_api: https://table-api.prod.internal/health/ready
       table_api_docs: https://table-api.prod.internal/docs
+      table_api_gateway: https://api.prod.internal/table-data
+      table_api_openapi: https://api.prod.internal/contracts/table-data-v1.openapi.json
     # Production allows read-only operations_viewer, break-glass admin, brand_administrator, access_approver, service_operator.
     # Environments can further restrict allowed_roles (e.g. removing service_operator in locked windows).
     allowed_roles:
