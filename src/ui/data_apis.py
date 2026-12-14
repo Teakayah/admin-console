@@ -619,7 +619,10 @@ def render_data_apis_hub(
                 st.session_state["data_apis_subtab"] = key
                 st.rerun()
 
-    datasets, workloads = _load_datasets_and_workloads(client, env_name=env_name)
+    if current_sub in ("published", "consumers"):
+        datasets, workloads = _load_datasets_and_workloads(client, env_name=env_name)
+    else:
+        datasets, workloads = [], []
     if current_sub == "published":
         if not can_approve_access:
             st.info(translate("governance.read_only_notice", locale=locale, role=translate(f"roles.{primary_role}", locale=locale)))

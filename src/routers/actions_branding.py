@@ -10,6 +10,7 @@ from src.auth import AuthenticatedUser, require_console_role
 from src.correlation import get_request_correlation_id
 from src.models import ActionDispatchResult, BrandPreviewRequest
 from src.services.dispatcher import (
+    clear_brand_cache,
     dispatch_mutating_action,
     fetch_active_brand_profile,
     proxy_scoped_read,
@@ -86,7 +87,7 @@ async def publish_brand_profile(
 ):
     """Publish a new active company brand profile via Portal."""
     cid = get_request_correlation_id(request)
-    return await dispatch_mutating_action(
+    res = await dispatch_mutating_action(
         env_param=env,
         header_target_env=x_target_environment,
         user=user,
@@ -100,6 +101,8 @@ async def publish_brand_profile(
         idempotency_key=idempotency_key,
         payload=payload.model_dump(),
     )
+    clear_brand_cache(env or x_target_environment)
+    return res
 
 
 @router.post("/brand/restore/{version}", response_model=ActionDispatchResult)
@@ -115,7 +118,7 @@ async def restore_brand_profile(
     if version < 1:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid version.")
     cid = get_request_correlation_id(request)
-    return await dispatch_mutating_action(
+    res = await dispatch_mutating_action(
         env_param=env,
         header_target_env=x_target_environment,
         user=user,
@@ -128,6 +131,8 @@ async def restore_brand_profile(
         correlation_id=cid,
         idempotency_key=idempotency_key,
     )
+    clear_brand_cache(env or x_target_environment)
+    return res
 
 
 @router.post("/brand/reset", response_model=ActionDispatchResult)
@@ -140,7 +145,7 @@ async def reset_brand_profile(
 ):
     """Reset active brand profile to editorial defaults via Portal."""
     cid = get_request_correlation_id(request)
-    return await dispatch_mutating_action(
+    res = await dispatch_mutating_action(
         env_param=env,
         header_target_env=x_target_environment,
         user=user,
@@ -153,6 +158,8 @@ async def reset_brand_profile(
         correlation_id=cid,
         idempotency_key=idempotency_key,
     )
+    clear_brand_cache(env or x_target_environment)
+    return res
 
 
 @router.post("/brand/logo", response_model=ActionDispatchResult)
@@ -174,7 +181,7 @@ async def upload_brand_logo(
         mime = validate_logo_bytes(raw_bytes, alt_en=alt_en, alt_fr=alt_fr)
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
-    return await dispatch_mutating_action(
+    res = await dispatch_mutating_action(
         env_param=env,
         header_target_env=x_target_environment,
         user=user,
@@ -189,3 +196,5 @@ async def upload_brand_logo(
         payload={"alt_en": alt_en.strip(), "alt_fr": alt_fr.strip()},
         files={"file": ("logo", raw_bytes, mime)},
     )
+    clear_brand_cache(env or x_target_environment)
+    return res

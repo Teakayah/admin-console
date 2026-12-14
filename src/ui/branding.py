@@ -97,6 +97,7 @@ def _handle_brand_confirmation(client: ConsoleBackendClient, *, env_name: str, l
                 st.session_state["brand_uploaded_logo"] = saved["logo_url"]
                 st.session_state["brand_logo_preview"] = pending["files"]["file"][1]
             st.session_state.pop("_brand_client_cache", None)
+            st.session_state.pop(f"_ac_brand_cache_{env_name}", None)
             cid = resp.json().get("correlation_id", "")
             st.session_state["brand_feedback"] = (
                 "success",

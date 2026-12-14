@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -75,18 +76,26 @@ def _get_backend_client() -> ConsoleBackendClient:
 
 
 def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[str, Any]:
+    cache_key = f"_ac_brand_cache_{env_name}"
+    now = time.monotonic()
+    cached = st.session_state.get(cache_key)
+    if isinstance(cached, tuple) and len(cached) == 2 and now < cached[0]:
+        return cached[1]
     try:
         api_brand = client.get_active_brand(env_name)
     except httpx.HTTPError as exc:
         logger.warning("Could not retrieve active branding (%s)", type(exc).__name__)
         api_brand = {}
     if api_brand and "light_tokens" in api_brand:
-        return normalize_brand_profile(api_brand)
-    brand_client = st.session_state.get(f"_ac_brand_client_{env_name}")
-    if brand_client is None:
-        brand_client = build_brand_client(env_name)
-        st.session_state[f"_ac_brand_client_{env_name}"] = brand_client
-    return normalize_brand_profile(brand_client.get_active_profile() or DEFAULT_BRAND_PROFILE)
+        profile = normalize_brand_profile(api_brand)
+    else:
+        brand_client = st.session_state.get(f"_ac_brand_client_{env_name}")
+        if brand_client is None:
+            brand_client = build_brand_client(env_name)
+            st.session_state[f"_ac_brand_client_{env_name}"] = brand_client
+        profile = normalize_brand_profile(brand_client.get_active_profile() or DEFAULT_BRAND_PROFILE)
+    st.session_state[cache_key] = (now + 30.0, profile)
+    return profile
 
 
 def _render_console_unavailable(locale: str) -> None:
@@ -251,6 +260,9 @@ def main() -> None:
         st.session_state.pop("data_apis_last_published", None)
         st.session_state.pop("api_monitor_checks", None)
         st.session_state.pop("api_monitor_alert_filter", None)
+        st.session_state.pop("_ac_envs_cache", None)
+        for ck in [k for k in st.session_state if str(k).startswith("_ac_brand_cache_")]:
+            st.session_state.pop(ck, None)
         st.rerun()
 
     if header_state["locale"] != locale or header_state["theme_mode"] != theme_mode:
@@ -261,12 +273,24 @@ def main() -> None:
         st.session_state["ac_tab"] = header_state["tab"]
         st.rerun()
 
-    try:
-        environments = client.list_environments()
-    except httpx.HTTPError as exc:
-        logger.warning("Could not retrieve console environments (%s)", type(exc).__name__)
-        _render_console_unavailable(locale)
-        return
+    user_oid = str(user.get("oid") or "")
+    envs_cache = st.session_state.get("_ac_envs_cache")
+    now_envs = time.monotonic()
+    if (
+        isinstance(envs_cache, tuple)
+        and len(envs_cache) == 3
+        and now_envs < envs_cache[0]
+        and envs_cache[1] == user_oid
+    ):
+        environments = envs_cache[2]
+    else:
+        try:
+            environments = client.list_environments()
+            st.session_state["_ac_envs_cache"] = (now_envs + 30.0, user_oid, environments)
+        except httpx.HTTPError as exc:
+            logger.warning("Could not retrieve console environments (%s)", type(exc).__name__)
+            _render_console_unavailable(locale)
+            return
     env_by_name = {e["name"]: e for e in environments}
     if monitor_link:
         target_env = monitor_link.get("env")

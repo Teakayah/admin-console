@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
 from hashlib import sha256
 from typing import Any, Optional
@@ -340,10 +342,32 @@ async def proxy_scoped_read(
     return resp.json()
 
 
+_BRAND_CACHE_LOCK = threading.Lock()
+_BRAND_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_BRAND_CACHE_TTL_S = 30.0
+_BRAND_ERROR_TTL_S = 10.0
+
+
+def clear_brand_cache(env_name: str | None = None) -> None:
+    """Clear cached active brand profile entries (for a single env or all envs)."""
+    with _BRAND_CACHE_LOCK:
+        if env_name is None:
+            _BRAND_CACHE.clear()
+        else:
+            _BRAND_CACHE.pop(env_name.strip().lower(), None)
+
+
 async def fetch_active_brand_profile(
     *, env_name: str, correlation_id: str
 ) -> dict[str, Any]:
-    """Fetch Portal's active brand tokens for ``env_name`` with fallback to editorial defaults."""
+    """Fetch Portal's active brand tokens for ``env_name`` with bounded TTL cache and fallback."""
+    cache_key = (env_name or "").strip().lower()
+    now = time.monotonic()
+    with _BRAND_CACHE_LOCK:
+        cached = _BRAND_CACHE.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return {**cached[1]}
+
     env_cfg = get_environment_config(env_name)
     if env_cfg is None:
         return {**DEFAULT_BRAND_PROFILE, "source": "fallback"}
@@ -360,7 +384,13 @@ async def fetch_active_brand_profile(
         if resp.status_code == 200:
             data = resp.json()
             if isinstance(data, dict) and "light_tokens" in data and "dark_tokens" in data:
-                return {**data, "source": "portal"}
+                result = {**data, "source": "portal"}
+                with _BRAND_CACHE_LOCK:
+                    _BRAND_CACHE[cache_key] = (time.monotonic() + _BRAND_CACHE_TTL_S, result)
+                return {**result}
     except Exception:
         pass
-    return {**DEFAULT_BRAND_PROFILE, "source": "fallback"}
+    fallback = {**DEFAULT_BRAND_PROFILE, "source": "fallback"}
+    with _BRAND_CACHE_LOCK:
+        _BRAND_CACHE[cache_key] = (time.monotonic() + _BRAND_ERROR_TTL_S, fallback)
+    return {**fallback}
