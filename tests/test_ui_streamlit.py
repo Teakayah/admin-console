@@ -145,10 +145,11 @@ def test_console_theme_uses_the_portal_demo_admin_preference(tmp_path, monkeypat
         assert not at.exception
         assert at.session_state["_platform_theme_mode"] == "dark"
 
-        _click_button(at, "platform_theme_system")
+        assert all(b.key != "platform_theme_system" for b in at.button)
+        _click_button(at, "platform_theme_light")
         at.run()
         assert not at.exception
-        assert portal.load() == "system"
+        assert portal.load() == "light"
     finally:
         clear_http_overrides()
         reset_store()

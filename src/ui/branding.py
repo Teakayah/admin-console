@@ -348,11 +348,12 @@ def render_branding_panel(
             key="brand_logo_alt_en",
         )
     with c2:
-        theme_val = str(active_brand.get("default_theme_mode") or "system")
-        theme_idx = ["system", "light", "dark"].index(theme_val if theme_val in ("system", "light", "dark") else "system")
+        raw_theme_val = str(active_brand.get("default_theme_mode") or "light").strip().lower()
+        theme_val = raw_theme_val if raw_theme_val in ("light", "dark") else "light"
+        theme_idx = ["light", "dark"].index(theme_val)
         default_theme = st.selectbox(
             translate("branding.default_theme", locale=locale),
-            options=["system", "light", "dark"],
+            options=["light", "dark"],
             index=theme_idx,
             key="brand_default_theme",
         )

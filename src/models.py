@@ -150,7 +150,7 @@ class BrandPreviewRequest(BaseModel):
     logo_url: str = Field(default="/logo-mark.svg", max_length=512)
     logo_alt_en: str = Field(default="Company logo", min_length=1, max_length=200)
     logo_alt_fr: str = Field(default="Logo de l'entreprise", min_length=1, max_length=200)
-    default_theme_mode: ThemeMode = "system"
+    default_theme_mode: ThemeMode = "light"
     light_tokens: dict[str, str]
     dark_tokens: dict[str, str]
 
