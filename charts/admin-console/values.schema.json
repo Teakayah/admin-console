@@ -159,7 +159,7 @@
     {
       "if": {
         "properties": {
-          "environment": { "const": "production" }
+          "environment": { "enum": ["staging", "production"] }
         },
         "required": ["environment"]
       },

@@ -22,7 +22,6 @@ on:
 permissions:
   contents: read
   packages: write
-  id-token: write
 
 jobs:
   helm-cd:
@@ -40,4 +39,9 @@ jobs:
       deployment-components: "api ui sync-worker"
       platform-common-repository: Teakayah/data-platform-common
       platform-common-ref: ${{ vars.PLATFORM_COMMON_REF || 'feat/common-platform' }}
-    secrets: inherit
+    secrets:
+      PLATFORM_COMMON_TOKEN: ${{ secrets.PLATFORM_COMMON_TOKEN }}
+      REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+      KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+      HELM_SITE_VALUES_B64: ${{ secrets.HELM_SITE_VALUES_B64 }}

@@ -41,3 +41,10 @@
 - **DQ-Held Refreshes (`held_dq_failed`)**: Datasets with `require_dq_pass=True` reject daily epoch swaps and retain yesterday's verified `active_epoch` whenever catalog DQ status is missing (`UNKNOWN`) or non-`PASS`. Fix upstream data quality in Databricks/Dictionary, then trigger **Refresh & Warm All** in **02 Data APIs → Cache & Monitoring**.
 - **Warmup Overdue (`warmup_overdue`)**: Triggered when no daily refresh completed within 26 hours; inspect scheduler webhooks or enqueue a manual refresh.
 - **Schema & Permission Drift (`schema_drift_detected`)**: Run **Sync Permissions Now** in **Cache Optimization Advisor** to pull updated `SELECT` principals (with `O(1)` epoch invalidation) or edit `allowed_columns`/`warmup_queries` to drop removed source columns.
+
+## 8. December 2026 Security Hardening Summary
+
+- **Downstream Bearer Token & HTTPS Guard (`src/platform_auth.py`)**: `downstream_bearer()` validates HTTPS redirect/target scheme rules before checking mock/dev auth and fails closed with HTTP `503` if Entra browser auth is unavailable outside `development`.
+- **Token Type Confusion & Thread-Safe Validation (`src/auth.py`)**: `validate_jwt_token()` rejects OIDC `id_token`s (tokens carrying `nonce` or matching `CLIENT_ID` without delegated `Console.Access` scope or explicit app roles when an API audience is configured), and `_decode_with_validator()` avoids mutating shared cached validator `_http_client` instances across concurrent requests.
+- **Deployment & Secret Least-Privilege (`charts/admin-console/values.schema.json`, `.github/workflows/cd.yml`, `Dockerfile`)**: Redis TLS is enforced in both `staging` and `production` schemas, CD workflows pass explicit secrets without `id-token: write`, and application code under `/app` stays owned by `root:root` in the container image.
+- **Operational Follow-Ups**: Pin third-party GitHub Actions to 40-character commit SHAs and run live `pip-audit --strict` against PyPI in connected CI. See [`tests/test_security_remediations.py`](../tests/test_security_remediations.py).

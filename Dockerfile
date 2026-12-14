@@ -8,7 +8,6 @@ COPY --from=platform_common /packages/platform-core ./platform-core
 COPY --from=platform_common /packages/platform-ui ./platform-ui
 COPY --from=platform_common /constraints/platform-constraints.txt ./platform-constraints.txt
 RUN python -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
     /opt/venv/bin/pip install --no-cache-dir -c platform-constraints.txt -r requirements.txt ./platform-core ./platform-ui
 
 FROM ${PYTHON_IMAGE} AS runtime
@@ -38,7 +37,7 @@ COPY scripts/migrate_audit.py ./scripts/migrate_audit.py
 COPY locale ./locale
 COPY environments.example.yaml ./environments.example.yaml
 
-RUN mkdir -p /var/data/snapshots /tmp && chown -R 10001:10001 /app /var/data /tmp
+RUN mkdir -p /var/data/snapshots /tmp && chown -R 10001:10001 /var/data /tmp
 
 USER 10001:10001
 EXPOSE 8010 8501

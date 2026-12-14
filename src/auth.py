@@ -276,16 +276,20 @@ def _resolve_mock_jwt_user(token: str) -> AuthenticatedUser | None:
 
 
 async def _decode_with_validator(validator: Any, token: str) -> Any:
-    """Validate JWT using custom HTTPX factory if configured."""
+    """Validate JWT using custom HTTPX factory if configured (without mutating shared validator)."""
     custom_factory = get_custom_client_factory()
     try:
         if custom_factory is not None:
             async with get_async_client(timeout=5.0) as client:
-                validator._http_client = client
-                try:
-                    return await validator.validate_token(token)
-                finally:
-                    validator._http_client = None
+                scoped_validator = EntraJWTValidator(
+                    tenant_id=validator.tenant_id,
+                    allowed_audiences=validator.allowed_audiences,
+                    client_id=validator.client_id,
+                    client_secret=validator.client_secret,
+                    jwks_uri=validator.jwks_uri,
+                    http_client=client,
+                )
+                return await scoped_validator.validate_token(token)
         return await validator.validate_token(token)
     except IdentityProviderUnavailable as exc:
         raise HTTPException(
@@ -325,6 +329,15 @@ async def validate_jwt_token(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Valid delegated Console access token required.",
+            )
+    elif expected_nonce is None:
+        scope = os.getenv("PLATFORM_AUTH_API_SCOPE", "Console.Access")
+        scp_tokens = set(str(claims.get("scp") or "").split())
+        raw_roles = claims.get("roles") or []
+        if claims.get("nonce") or (scope not in scp_tokens and not raw_roles):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Valid Console API access token required (ID tokens are rejected).",
             )
 
     if expected_nonce is not None:

@@ -29,11 +29,13 @@ def browser_auth():
 
 
 async def downstream_bearer(user, environment, service: str) -> str:
-    auth = browser_auth()
-    if auth is None:
-        return user.raw_token or ""
     if get_environment() != "development" and not environment.service_url(service).startswith("https://"):
         raise HTTPException(503, "An HTTPS service URL is required for delegated access.")
+    auth = browser_auth()
+    if auth is None:
+        if get_environment() != "development":
+            raise HTTPException(503, "Platform delegated authentication is required outside development.")
+        return user.raw_token or ""
     scope = environment.delegated_scopes.get(service)
     if not scope:
         raise HTTPException(503, "Delegated access is not configured for this service and environment.")
