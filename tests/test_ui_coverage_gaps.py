@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 from streamlit.testing.v1 import AppTest
 
-from src.http_client import clear_http_overrides, register_service_transport
+from src.http_client import register_service_transport
 from src.store import get_store
 
 
@@ -79,7 +79,7 @@ def test_table_api_ops_bff_error_and_cache_routes(console_env) -> None:
 def test_data_apis_sandbox_widgets_via_apptest() -> None:
     def _run_sandbox() -> None:
         from dataclasses import dataclass
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
 
         from src.ui.data_apis_sandbox import (
             render_curation_controls,
@@ -144,7 +144,7 @@ def test_data_apis_sandbox_widgets_via_apptest() -> None:
 def test_data_apis_hub_all_subtabs_and_actions_via_apptest() -> None:
     def _run_hub() -> None:
         from dataclasses import dataclass
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
         import streamlit as st
         from src.ui.data_apis import render_data_apis_hub
 
@@ -292,8 +292,7 @@ def test_data_apis_hub_all_subtabs_and_actions_via_apptest() -> None:
 def test_governance_audit_and_operations_panels_via_apptest() -> None:
     def _run_gov() -> None:
         from dataclasses import dataclass
-        from typing import Any
-        import streamlit as st
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
         from src.ui.governance import render_governance_panel
 
         @dataclass
@@ -344,7 +343,7 @@ def test_governance_audit_and_operations_panels_via_apptest() -> None:
     # Audit panel with prefill, partial warning, and error response
     def _run_audit() -> None:
         from dataclasses import dataclass
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
         import streamlit as st
         from src.ui.audit import render_audit_panel
 
@@ -387,7 +386,7 @@ def test_governance_audit_and_operations_panels_via_apptest() -> None:
     # Branding panel read-only & restore button paths + Operations error dispatch
     def _run_ops_and_brand() -> None:
         from dataclasses import dataclass
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
         from src.ui.branding import render_branding_panel
         from src.ui.operations import render_operations_panel
         from src.config import DEFAULT_BRAND_PROFILE

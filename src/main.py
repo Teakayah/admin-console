@@ -10,6 +10,7 @@ from platform_ui.icons import FAVICON_PATH, LOGO_MARK_RAW_SVG
 
 from src.config import get_allowed_origins, validate_startup_config
 from src.platform_auth import browser_auth
+from src.http_client import monitoring_lifespan
 from src.routers import actions, auth_router, health, overview
 from src.store import get_store
 
@@ -20,7 +21,8 @@ async def lifespan(app: FastAPI):
     validate_startup_config()
     browser_auth()
     get_store()
-    yield
+    async with monitoring_lifespan():
+        yield
 
 
 app = FastAPI(

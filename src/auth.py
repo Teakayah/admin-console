@@ -6,7 +6,7 @@ import logging
 import os
 import secrets
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from platform_core.auth import (

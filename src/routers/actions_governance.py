@@ -1,11 +1,11 @@
 """Access approver endpoints for Portal access requests and Table Data API governance."""
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
-from src.auth import AuthenticatedUser, require_any_console_role, require_console_role
+from src.auth import AuthenticatedUser, require_console_role
 from src.correlation import get_request_correlation_id
 from src.models import (
     AccessRequestDecision,

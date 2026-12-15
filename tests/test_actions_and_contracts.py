@@ -306,7 +306,7 @@ def test_governance_ui_renders_table_api_field_names_and_live_onboarding(tmp_pat
     monkeypatch.setenv("ENVIRONMENTS_CONFIG", str(BASE_DIR / "environments.example.yaml"))
 
     def _run_data_apis(subtab: str):
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
 
         import streamlit as st
         from src.ui.data_apis import render_data_apis_hub

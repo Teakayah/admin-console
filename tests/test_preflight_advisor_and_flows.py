@@ -5,7 +5,6 @@ from typing import Any
 
 from streamlit.testing.v1 import AppTest
 
-from src.ui.client import ConsoleBackendClient
 
 
 def test_bff_preflight_and_sync_permissions_proxies(console_env):
@@ -61,10 +60,8 @@ def test_cache_optimization_advisor_flags_and_remediates_via_apptest(tmp_path, m
     monkeypatch.setenv("ENABLE_MOCK_AUTH", "true")
     monkeypatch.setenv("SNAPSHOT_DB_PATH", str(tmp_path / "advisor_ro.duckdb"))
 
-    calls: list[tuple[str, str, Any]] = []
-
     def _run_advisor():
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
 
         import streamlit as st
         from src.ui.cache_advisor import render_cache_advisor
@@ -162,7 +159,7 @@ def test_wizard_manual_fallback_when_dictionary_offline(tmp_path, monkeypatch):
     monkeypatch.setenv("SNAPSHOT_DB_PATH", str(tmp_path / "wiz_offline.duckdb"))
 
     def _run_wiz():
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
 
         from src.ui.data_apis_wizard import render_publish_wizard
 
@@ -250,7 +247,7 @@ def test_published_apis_preflight_button_runs_summary(tmp_path, monkeypatch):
     monkeypatch.setenv("SNAPSHOT_DB_PATH", str(tmp_path / "pub_preflight.duckdb"))
 
     def _run_pub():
-        from typing import Any
+        from typing import Any  # noqa: F401 - AppTest executes this function as an isolated script
 
         import streamlit as st
         from src.ui.data_apis import render_data_apis_hub

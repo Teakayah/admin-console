@@ -336,8 +336,14 @@ def test_cross_app_scenario_1_and_2_live_aggregation_and_partial_outage(full_pla
     console: TestClient = full_platform["console"]
     transports = full_platform["transports"]
 
-    # Scenario 1: All 3 real services respond healthy
-    overview = console.get("/api/v1/console/overview?env=development", headers=_auth("mock-ops-viewer"))
+    from unittest.mock import patch
+    from src.store import get_store
+
+    # A healthy probe needs only the store's merge read for each service.
+    store = get_store()
+    with patch.object(store, "get_health_snapshot", wraps=store.get_health_snapshot) as reads:
+        overview = console.get("/api/v1/console/overview?env=development", headers=_auth("mock-ops-viewer"))
+        assert reads.call_count == 3
     assert overview.status_code == 200
     body = overview.json()
     assert body["overall_status"] == "healthy", body["services"]

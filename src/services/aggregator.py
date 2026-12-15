@@ -148,7 +148,6 @@ def _record_and_build_healthy_panel(
     store: Any,
     env_cfg: EnvironmentConfig,
     service_key: str,
-    prior: dict[str, Any] | None,
     checked_at: str,
     payload: dict[str, Any],
     readiness: ReadinessDiagnostic,
@@ -162,6 +161,7 @@ def _record_and_build_healthy_panel(
         reported if reported in ("healthy", "degraded", "unavailable") else "degraded"  # type: ignore[assignment]
     )
     is_healthy = reported_status == "healthy"
+    prior = None if is_healthy else store.get_health_snapshot(env_cfg.name, service_key)
     last_ok = checked_at if is_healthy else (prior.get("last_successful_at") if prior else None)
     diag_url = _resolve_diag_url(env_cfg, service_key, payload.get("diagnostics_url"))
     last_sync = payload.get("last_successful_sync_at")
@@ -219,7 +219,6 @@ async def _fetch_single_status(
     store = get_store()
     base_url = env_cfg.service_url(service_key)
     checked_at = utc_now_iso()
-    prior = store.get_health_snapshot(env_cfg.name, service_key)
 
     headers = {"X-Correlation-ID": correlation_id, "X-Target-Environment": env_cfg.name}
     token = await downstream_bearer(user, env_cfg, service_key)
@@ -229,7 +228,7 @@ async def _fetch_single_status(
     probe_latency_ms = None
     readiness = ReadinessDiagnostic()
     try:
-        async with get_async_client(base_url=base_url, timeout=timeout) as client:
+        async with get_async_client(base_url=base_url, timeout=timeout, monitoring=service_key) as client:
             params = {"trend_minutes": trend_minutes} if trend_minutes else {}
             if notification_since is not None:
                 params["include_notifications"] = "true"
@@ -259,7 +258,7 @@ async def _fetch_single_status(
                 store=store,
                 env_cfg=env_cfg,
                 service_key=service_key,
-                prior=prior,
+                prior=store.get_health_snapshot(env_cfg.name, service_key),
                 checked_at=checked_at,
                 panel_status="degraded",
                 failure_msg=f"HTTP {resp.status_code} from status endpoint",
@@ -274,7 +273,6 @@ async def _fetch_single_status(
             store=store,
             env_cfg=env_cfg,
             service_key=service_key,
-            prior=prior,
             checked_at=checked_at,
             payload=resp.json(),
             readiness=readiness,
@@ -284,6 +282,7 @@ async def _fetch_single_status(
         )
 
     except Exception as exc:
+        prior = store.get_health_snapshot(env_cfg.name, service_key)
         http_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
         err_text = f"HTTP {http_code}" if http_code else f"{type(exc).__name__}: {str(exc)[:160]}"
         return _build_degraded_or_error_panel(
@@ -404,7 +403,7 @@ async def _fetch_service_audit(
         params["action"] = action
 
     try:
-        async with get_async_client(base_url=base_url, timeout=timeout) as client:
+        async with get_async_client(base_url=base_url, timeout=timeout, monitoring=service_key) as client:
             resp = await client.get("/api/v1/admin/audit", params=params, headers=headers)
         if resp.status_code >= 400:
             return service_key, [], f"HTTP {resp.status_code}"

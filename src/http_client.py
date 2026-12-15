@@ -1,11 +1,25 @@
 """Pluggable httpx AsyncClient factory backed by platform_core.http_client."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import AsyncIterator, Callable, Optional
 
 import httpx
-from platform_core.http_client import create_async_client
+from platform_core.http_client import ServiceTransportPool, create_async_client
+
+# Keep a slow service from exhausting the other panels' connection budgets.
+_MONITORING_POOLS = {
+    name: ServiceTransportPool(max_operations=4) for name in ("portal", "dictionary_api", "table_data_api")
+}
+
+
+@asynccontextmanager
+async def monitoring_lifespan() -> AsyncIterator[None]:
+    async with AsyncExitStack() as stack:
+        for pool in _MONITORING_POOLS.values():
+            await stack.enter_async_context(pool.lifespan())
+        yield
+
 
 HttpClientFactory = Callable[[float], httpx.AsyncClient]
 
@@ -48,6 +62,7 @@ async def get_async_client(
     *,
     base_url: Optional[str] = None,
     timeout: float = 5.0,
+    monitoring: str | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Yield a configured ``httpx.AsyncClient`` honoring any registered test transport."""
     if _custom_factory is not None:
@@ -60,6 +75,10 @@ async def get_async_client(
 
     norm_url = (base_url or "").rstrip("/")
     transport = _service_transports.get(norm_url)
+    if transport is None and monitoring:
+        async with _MONITORING_POOLS[monitoring].client(base_url=norm_url, timeout=timeout) as client:
+            yield client
+        return
     async with create_async_client(
         base_url=norm_url,
         timeout=timeout,
