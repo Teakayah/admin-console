@@ -42,7 +42,7 @@ def test_streamlit_backend_forwards_the_session_and_csrf_only_to_console(monkeyp
         return httpx.Response(200, json={"user": {"oid": "operator"}})
 
     with closing(ConsoleBackendClient(
-        "http://admin-console-api:8010",
+        "https://admin-console-api:8010",
         browser_cookies={
             session_cookie: "test-session", "ac_csrf_token": "test-csrf",
             "dd_portal_session": "unrelated", "other_session": "unrelated",
@@ -177,3 +177,9 @@ def test_helm_uses_private_ingress_and_isolates_worker_credentials(tmp_path):
     assert paths == {"/": "admin-console-ui", "/api/v1/auth": "admin-console-api"}
     network = next(doc for doc in docs if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"] == "admin-console-sync-worker")
     assert network["spec"]["ingress"] == []
+
+
+def test_console_rejects_cleartext_backend(monkeypatch):
+    monkeypatch.setattr("src.ui.client.get_environment", lambda: "production")
+    with pytest.raises(RuntimeError, match="HTTPS"):
+        ConsoleBackendClient("http://admin-console-api:8010")

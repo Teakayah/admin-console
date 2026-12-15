@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Any, Optional
 
 import httpx
+from platform_core.http_client import service_tls_context
 from platform_core.outbox import run_with_snapshot_reload
 from platform_core.preferences import SharedThemePreferences, ThemePreferences, ThemePreferenceStore
 from platform_ui.i18n import LocaleCatalog
@@ -80,11 +81,14 @@ class ConsoleBackendClient:
             allowed_cookies.add("dd_portal_session")
         cookies = {key: value for key, value in (browser_cookies or {}).items() if key in allowed_cookies}
         if self.api_base_url:
+            if get_environment() != "development" and not self.api_base_url.startswith("https://"):
+                raise RuntimeError("ADMIN_CONSOLE_API_URL must use HTTPS outside development.")
             self._client: httpx.Client = httpx.Client(
                 base_url=self.api_base_url,
                 timeout=15.0,
                 cookies=cookies,
                 trust_env=False,
+                verify=service_tls_context(),
                 transport=transport,
             )
         else:

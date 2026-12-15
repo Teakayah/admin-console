@@ -99,10 +99,11 @@
       "properties": {
         "enabled": { "const": true },
         "allowDns": { "type": "boolean" },
-        "egressPorts": {
-          "type": "array",
-          "items": { "type": "integer", "minimum": 1 }
-        }
+        "redisCidrs": { "type": "array", "items": { "type": "string" } },
+        "httpsCidrs": { "type": "array", "items": { "type": "string" } },
+        "apiTargets": { "type": "array", "items": { "type": "object" } },
+        "apiClients": { "type": "array", "items": { "type": "object" } },
+        "componentPeers": { "type": "object" }
       }
     },
     "redis": {

@@ -33,7 +33,11 @@ from src.store import InMemoryRedisClient, reset_store
 
 REPOS_ROOT = Path(__file__).resolve().parents[2]
 PORTAL_REPO = REPOS_ROOT / "dataportal"
-DICTIONARY_REPO = REPOS_ROOT / "datadictionnary-joint-demo"
+DICTIONARY_REPO = REPOS_ROOT / "datadictionnary"
+if not DICTIONARY_REPO.is_dir():
+    DICTIONARY_REPO = REPOS_ROOT / "dictionary"
+if not DICTIONARY_REPO.is_dir():
+    DICTIONARY_REPO = REPOS_ROOT / "datadictionnary-joint-demo"
 TABLE_API_REPO = REPOS_ROOT / "table-data-api"
 PLATFORM_CORE_SOURCE = REPOS_ROOT / "data-platform-common" / "packages" / "platform-core" / "src"
 

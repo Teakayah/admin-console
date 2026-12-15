@@ -88,23 +88,21 @@ persistence:
 networkPolicy:
   enabled: true
   allowDns: true
-  egressPorts:
-    - 443
-    - 6379
-    - 8000
-    - 8010
-    - 8080
-    - 8090
+  controllerPodLabels: {app.kubernetes.io/component: controller}
+  redisPodLabels: {app.kubernetes.io/name: redis}
+  redisCidrs: []
+  httpsCidrs: []
+  componentPeers: {}
 
 redis:
   urlSecret:
-    name: redis-auth
+    name: admin-console-redis
     key: url
   tls:
     enabled: true
   auth:
     enabled: true
-    existingSecret: redis-auth
+    existingSecret: admin-console-redis
     existingSecretKey: password
   persistence:
     appendonly: true
@@ -128,7 +126,6 @@ config:
   LOG_LEVEL: INFO
   AIRGAPPED_MODE: "true"
   PORT: "8010"
-  ADMIN_CONSOLE_API_URL: "http://admin-console-api:8010"
   SNAPSHOT_DB_PATH: "/var/data/snapshots/admin_console_ro.duckdb"
   DOWNSTREAM_STATUS_TIMEOUT_SECONDS: "3.0"
   DOWNSTREAM_ACTION_TIMEOUT_SECONDS: "10.0"
