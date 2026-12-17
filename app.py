@@ -33,6 +33,7 @@ from src.ui.client import (
 )
 from src.ui.data_apis import render_data_apis_hub
 from src.ui.governance import render_governance_panel
+from src.ui.monitoring import REFRESH_SECONDS, bind_monitor_session, monitor_fragment
 from src.ui.operations import render_operations_panel
 from src.ui.overview import render_overview_panel
 
@@ -131,6 +132,7 @@ def main() -> None:
         _render_console_unavailable(locale)
         return
     user: dict[str, Any] | None = session_status.get("user")
+    bind_monitor_session(user)
     theme_prefs = (
         build_theme_preferences(str(user["oid"]))
         if user and user.get("oid")
@@ -347,7 +349,10 @@ def main() -> None:
             st.session_state.pop("api_monitor_error_search", None)
             st.rerun()
         if active_tab == "overview":
-            st.button(translate("overview.refresh", locale=locale), key="overview_refresh_btn")
+            auto_refresh = st.toggle(
+                translate("api_monitor.auto_refresh", locale=locale, seconds=REFRESH_SECONDS),
+                key="overview_auto_refresh",
+            )
         elif active_tab == "data_apis":
             auto_refresh = render_api_monitor_controls(
                 locale=locale, docs_url=active_env_meta.get("diagnostics_links", {}).get("table_api_docs"),
@@ -357,7 +362,11 @@ def main() -> None:
         st.warning(translate("app.production_warning", locale=locale))
 
     if active_tab == "overview":
-        render_overview_panel(client, env_name=env_name, env_label=env_label, locale=locale)
+        @monitor_fragment(client, env_name=env_name, locale=locale, tab="overview", refresh=auto_refresh)
+        def live_overview() -> None:
+            render_overview_panel(client, env_name=env_name, env_label=env_label, locale=locale)
+
+        live_overview()
     elif active_tab == "data_apis":
         render_data_apis_hub(
             client,

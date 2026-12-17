@@ -114,7 +114,9 @@ def render_overview_panel(
     locale: str = "en",
 ) -> None:
     """Render platform health while preserving the API's partial-outage states."""
-    st.caption(translate("overview.subtitle", locale=locale, env=env_label))
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.button(translate("overview.refresh", locale=locale), key="overview_refresh_btn")
+        st.caption(translate("overview.subtitle", locale=locale, env=env_label))
     try:
         overview = client.get_overview(env_name)
     except Exception as exc:

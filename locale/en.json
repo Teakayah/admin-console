@@ -150,6 +150,8 @@
     "http_status": "HTTP status",
     "milliseconds": "{value} ms",
     "service_health": "Service health",
+    "active_alert_count": "Active alerts",
+    "notification_count": "Recent notification events",
     "active_alert": "Active alert",
     "activity": "Exports and sync",
     "stale_activity": "Current activity is unavailable while the API is unhealthy.",

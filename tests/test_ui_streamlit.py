@@ -166,6 +166,8 @@ def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypa
         assert not at.exception
         html = "\n".join(el.proto.body for el in at.get("html"))
         assert "Data APIs Hub" in html or "Data APIs Hub" in "\n".join(el.value for el in at.get("heading"))
+        assert "<dt>Active alerts</dt><dd>2</dd>" in html
+        assert "Recent notification events" not in html
         assert at.toggle(key="api_monitor_auto_refresh").value is False
         assert len(at.session_state["api_monitor_checks"]["development"]) == 1
         assert 'class="platform-kpi-strip"' in html
@@ -205,6 +207,7 @@ def test_api_monitor_shows_activity_and_flags_outdated_counts(tmp_path, monkeypa
         html = "\n".join(el.proto.body for el in at.get("html"))
         assert 'class="platform-kpi-strip"' not in html
         assert "Current activity is unavailable" in html
+        assert "<dt>Active alerts</dt>" not in html
         assert "<dt>Readiness</dt><dd>Not ready · HTTP 503</dd>" in html
     finally:
         clear_http_overrides()
@@ -266,6 +269,7 @@ def test_api_monitor_follow_and_notification_link(tmp_path, monkeypatch):
         assert not at.exception
         assert _get_button(at, "api_monitor_follow").label == "Unfollow this page"
         html = "\n".join(el.proto.body for el in at.get("html"))
+        assert "Recent notification events" in html
         assert "Enable Chrome notifications" in html and "data-notifications" in html
         _click_button(at, "api_monitor_follow")
         at.run()

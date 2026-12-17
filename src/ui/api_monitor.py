@@ -15,12 +15,12 @@ from platform_ui.notifications import render_browser_notifications
 
 from src.ui.cache_advisor import render_cache_advisor
 from src.ui.client import ConsoleBackendClient, translate
+from src.ui.monitoring import REFRESH_SECONDS, monitor_fragment
 from src.ui.overview import format_status_timestamp, readiness_rows, render_status_details
 
 logger = logging.getLogger(__name__)
 
 _HISTORY_SIZE = 12
-_REFRESH_SECONDS = 30
 _ALERT_CODES = (
     "sync_stale",
     "export_worker_stale",
@@ -62,13 +62,23 @@ def _probe_time(value: object, *, locale: str) -> str:
 
 def render_api_monitor_controls(*, locale: str, docs_url: str | None) -> bool:
     """Render the monitor's actions alongside the environment selector."""
-    st.button(translate("overview.refresh", locale=locale), key="api_monitor_refresh", icon=material_icon("refresh"))
+    monitoring = st.session_state.get("data_apis_subtab_override", st.session_state.get("data_apis_subtab")) == "monitoring"
+    if not monitoring:
+        st.button(translate("overview.refresh", locale=locale), key="data_apis_refresh", icon=material_icon("refresh"))
     if docs_url:
         st.link_button(_label("open_docs", locale), docs_url, icon=material_icon("external"))
-    return st.toggle(_label("auto_refresh", locale, seconds=_REFRESH_SECONDS), key="api_monitor_auto_refresh")
+    return monitoring and st.toggle(_label("auto_refresh", locale, seconds=REFRESH_SECONDS), key="api_monitor_auto_refresh")
 
 
-def _render_service_health(panel: dict[str, Any], *, locale: str) -> None:
+def _render_service_health(panel: dict[str, Any], *, locale: str, following: bool = False) -> None:
+    metrics = {} if panel["stale"] else panel["metrics"]
+    counts = []
+    alerts = (metrics.get("alert_evaluation") or {}).get("active")
+    if isinstance(alerts, list):
+        counts.append((_label("active_alert_count", locale), _number(len(alerts), locale=locale)))
+    events = metrics.get("notification_events")
+    if following and isinstance(events, list):
+        counts.append((_label("notification_count", locale), _number(len(events), locale=locale)))
     with st.container(key="api_monitor_summary"):
         identity, details = st.columns([2, 3], gap="medium", vertical_alignment="center")
         with identity:
@@ -86,6 +96,7 @@ def _render_service_health(panel: dict[str, Any], *, locale: str) -> None:
                     (_label("probe_latency", locale), _probe_time(panel.get("probe_latency_ms"), locale=locale)),
                     (_label("http_status", locale), _number(panel.get("http_status"), locale=locale)),
                     *readiness_rows(panel, locale=locale),
+                    *counts,
                 ],
                 "admin-service-details",
             )
@@ -548,20 +559,26 @@ def render_api_monitor(
     follow = {}
     try:
         follow = client.get_table_api_follow(env_name)
-        if st.button(
-            _label("unfollow" if follow["following"] else "follow", locale), key="api_monitor_follow",
-        ):
-            client.set_table_api_follow(env_name, not follow["following"])
-            st.rerun()
     except httpx.HTTPError:
         render_notice_strip(_label("follow_unavailable", locale), icon="activity")
 
     following = follow.get("following", False)
-    if following:
-        st.caption(_label("follow_notice", locale, environment=env_label))
 
-    @st.fragment(run_every=_REFRESH_SECONDS if auto_refresh or following else None)
+    @monitor_fragment(
+        client, env_name=env_name, locale=locale, tab="data_apis", refresh=auto_refresh or following,
+    )
     def live_status() -> None:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.button(translate("overview.refresh", locale=locale), key="api_monitor_refresh", icon=material_icon("refresh"))
+            if follow and st.button(_label("unfollow" if following else "follow", locale), key="api_monitor_follow"):
+                try:
+                    client.set_table_api_follow(env_name, not following)
+                except httpx.HTTPError:
+                    render_notice_strip(_label("follow_unavailable", locale), icon="activity")
+                else:
+                    st.rerun()
+            if following:
+                st.caption(_label("follow_notice", locale, environment=env_label))
         try:
             panel = client.get_table_api_status(env_name, trend_minutes=st.session_state.get(_TREND_WINDOW_KEY, 15))
         except httpx.HTTPError as exc:
@@ -586,7 +603,7 @@ def render_api_monitor(
                     for event in events
                 ],
             )
-        _render_service_health(panel, locale=locale)
+        _render_service_health(panel, locale=locale, following=following)
         with st.container(key="api_monitor_data"):
             if panel["stale"]:
                 render_notice_strip(_label("stale_activity", locale), icon="clock")

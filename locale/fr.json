@@ -150,6 +150,8 @@
     "http_status": "Statut HTTP",
     "milliseconds": "{value} ms",
     "service_health": "État du service",
+    "active_alert_count": "Alertes actives",
+    "notification_count": "Notifications récentes",
     "active_alert": "Alerte active",
     "activity": "Exports et synchronisation",
     "stale_activity": "L’activité en cours est indisponible tant que l’API est en anomalie.",
