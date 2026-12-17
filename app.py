@@ -19,7 +19,7 @@ from platform_ui.chrome import (
 )
 from platform_ui.components import render_section_header
 from platform_ui.icons import get_favicon_data_uri
-from platform_ui.theme import DEFAULT_BRAND_PROFILE, get_theme_mode, inject_theme_css, normalize_brand_profile
+from platform_ui.theme import DEFAULT_BRAND_PROFILE, build_theme_css, get_theme_mode, inject_theme_css, normalize_brand_profile
 
 from src.config import get_environment, get_redirect_uri, load_environments_registry
 from src.ui.api_monitor import render_api_monitor_controls
@@ -29,6 +29,7 @@ from src.ui.client import (
     ConsoleBackendClient,
     build_brand_client,
     build_theme_preferences,
+    get_locale_catalog,
     translate,
 )
 from src.ui.data_apis import render_data_apis_hub
@@ -102,6 +103,14 @@ def _resolve_brand_profile(client: ConsoleBackendClient, env_name: str) -> dict[
 def _render_console_unavailable(locale: str) -> None:
     st.error(translate("app.service_unavailable", locale=locale))
     st.button(translate("app.retry", locale=locale), key="ac_retry_connection", type="primary")
+
+
+def prepare_ui() -> None:
+    """Prime role-neutral assets without fetching restricted operator data."""
+    get_locale_catalog()
+    get_favicon_data_uri()
+    for theme in ("light", "dark"):
+        build_theme_css(DEFAULT_BRAND_PROFILE, theme_mode=theme)
 
 
 def main() -> None:

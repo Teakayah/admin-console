@@ -15,7 +15,7 @@
 {{- $_ := set $apiValues "service" (dict "enabled" true "type" "ClusterIP" "port" .Values.apiService.port "targetPort" $apiPort) -}}
 {{- $api := merge (dict "component" "api" "Values" $apiValues "allowedIngressComponents" (list "ui") "extraVolumes" $volumes "extraVolumeMounts" $mounts "command" (list "uvicorn" "src.main:app" "--host" "0.0.0.0" "--port" (printf "%d" $apiPort) "--workers" "1") "livenessPath" "/health/live" "readinessPath" "/health/ready") $app -}}
 {{- $authPath := dict "path" "/api/v1/auth" "pathType" "Prefix" "backend" (dict "service" (dict "name" (printf "%s-api" $fullname) "port" (dict "number" .Values.apiService.port))) -}}
-{{- $ui := merge (dict "component" "ui" "localApiPort" $apiPort "extraVolumes" $volumes "extraVolumeMounts" $mounts "extraIngressPaths" (list $authPath) "command" (list "streamlit" "run" "app.py" (printf "--server.port=%d" $uiPort) "--server.address=0.0.0.0" "--server.headless=true") "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health") $app -}}
+{{- $ui := merge (dict "component" "ui" "localApiPort" $apiPort "extraVolumes" $volumes "extraVolumeMounts" $mounts "extraIngressPaths" (list $authPath) "command" (list "python" "-m" "src.streamlit_app" (printf "--server.port=%d" $uiPort) "--server.address=0.0.0.0" "--server.headless=true") "livenessPath" "/_stcore/health" "readinessPath" "/_stcore/health") $app -}}
 {{- $uiValues := deepCopy $cfg -}}
 {{- $_ := set $uiValues "secrets" (dict) -}}
 {{- $_ := set $ui "Values" $uiValues -}}

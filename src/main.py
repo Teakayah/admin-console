@@ -21,6 +21,7 @@ async def lifespan(app: FastAPI):
     validate_startup_config()
     browser_auth()
     get_store()
+    app.openapi()
     async with monitoring_lifespan():
         yield
 
